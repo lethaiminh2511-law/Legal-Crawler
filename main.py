@@ -3,6 +3,7 @@ import subprocess
 from pathlib import Path
 import traceback
 
+from crawlers.moj import APPRAISAL_DAYS, APPRAISAL_OUTPUT, APPRAISAL_URL
 from whatsapp_sender import resolve_window
 
 
@@ -19,7 +20,7 @@ def get_crawler_args(crawler_file: Path, window: str) -> list[str]:
     return ["--days", days]
 
 
-def run_crawlers():
+def run_crawlers(*, appraisals_only: bool = False):
     crawler_dir = Path("crawlers")
 
     if not crawler_dir.exists():
@@ -29,7 +30,7 @@ def run_crawlers():
     crawler_files = sorted(
         crawler_file
         for crawler_file in crawler_dir.glob("*.py")
-        if crawler_file.name != "__init__.py"
+        if crawler_file.name != "__init__.py" and (not appraisals_only or crawler_file.name == "moj.py")
     )
 
     if not crawler_files:
@@ -44,7 +45,14 @@ def run_crawlers():
     for crawler_file in crawler_files:
         print(f"▶ Running: {crawler_file.name}")
         module_name = f"crawlers.{crawler_file.stem}"
-        crawler_args = get_crawler_args(crawler_file, selected_window)
+        if appraisals_only:
+            crawler_args = [
+                "--prefixes", APPRAISAL_URL, "--days", str(APPRAISAL_DAYS),
+                "--max-pages-per-prefix", "20", "--max-articles", "250",
+                "--output", APPRAISAL_OUTPUT,
+            ]
+        else:
+            crawler_args = get_crawler_args(crawler_file, selected_window)
 
         try:
             subprocess.run(
@@ -93,9 +101,9 @@ def run_whatsapp_sender():
 
 
 def main():
-    # success = run_crawlers()
-    # if not success:
-    #     print("\n⛔ Some crawlers failed.")
+    # Keep the existing JSON feeds for other sources.
+    if not run_crawlers(appraisals_only=True):
+        print("⚠️ MOJ appraisal refresh failed. Sending available feeds.")
     run_whatsapp_sender()
 
 
