@@ -199,7 +199,8 @@ def extract_listing_date(node: Tag) -> Optional[str]:
     if not match:
         return None
 
-    return format_datetime(" ".join(part for part in match.groups() if part))
+    value = format_datetime(" ".join(part for part in match.groups() if part))
+    return value[:10] if value and not match[2] else value
 
 
 def appraisal_listing_date(link: Tag) -> tuple[Tag, Optional[str]]:
@@ -404,7 +405,8 @@ def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
         title=extract_title(soup) or fallback.title,
         url=fallback.url,
         source=SOURCE_NAME,
-        published_at=extract_published_at(soup) or fallback.published_at,
+        published_at=(fallback.published_at if len(fallback.published_at or "") == 10
+                      else extract_published_at(soup) or fallback.published_at),
         summary_raw=extract_summary(soup) or fallback.summary_raw,
         category_url=fallback.category_url,
     )

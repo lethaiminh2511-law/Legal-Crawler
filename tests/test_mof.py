@@ -37,7 +37,7 @@ class MofCrawlerTest(unittest.TestCase):
             "Bộ Tài chính lấy ý kiến dự thảo văn bản quy phạm pháp luật.",
         )
         self.assertEqual(articles[0].category_url, mof.build_category_url("category-1"))
-        self.assertEqual(articles[1].published_at, "2026-06-24 00:00")
+        self.assertEqual(articles[1].published_at, "2026-06-24")
 
     def test_extract_listing_articles_accepts_content_wrapper_and_absolute_url(self):
         payload = {

@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 
+from crawlers.common.dates import publication_time
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -208,21 +209,21 @@ def extract_published_at(soup: BeautifulSoup) -> Optional[str]:
     if meta_date:
         parsed = try_parse_datetime(meta_date)
         if parsed:
-            return parsed.strftime("%Y-%m-%d %H:%M")
+            return publication_time(parsed, meta_date)
 
     time_tag = soup.find("time")
     if time_tag:
         time_text = clean_text(time_tag.get("datetime") or time_tag.get_text(" "))
         parsed = try_parse_datetime(time_text)
         if parsed:
-            return parsed.strftime("%Y-%m-%d %H:%M")
+            return publication_time(parsed, time_text)
 
     page_text = clean_text(soup.get_text(" "))
     match = DATE_PATTERN.search(page_text)
     if match:
         parsed = try_parse_datetime(match.group(0))
         if parsed:
-            return parsed.strftime("%Y-%m-%d %H:%M")
+            return publication_time(parsed, match.group(0))
 
     return None
 

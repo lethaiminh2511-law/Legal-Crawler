@@ -15,12 +15,14 @@ import requests
 import urllib3
 from bs4 import BeautifulSoup
 
+from crawlers.common.dates import publication_time
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
 SOURCE_NAME = "VIB Online"
 BASE_SITE_URL = "https://vibonline.com.vn/"
+DRAFT_INDEX = BASE_SITE_URL + "du-thao"
 LISTING_URL_TEMPLATE = "https://vibonline.com.vn/du-thao/page/{page}"
 
 DATE_PATTERN = re.compile(
@@ -119,7 +121,7 @@ def format_datetime(raw: Optional[str]) -> Optional[str]:
     parsed = try_parse_datetime(raw)
     if not parsed:
         return None
-    return parsed.strftime("%Y-%m-%d %H:%M")
+    return publication_time(parsed, raw)
 
 
 def parse_date_arg(raw: str) -> Optional[date]:
@@ -356,6 +358,19 @@ def article_to_json_dict(article: ParsedArticle) -> dict:
     }
 
 
+def first_page(session: requests.Session, verify_ssl: bool) -> list[ParsedArticle]:
+    for url in (DRAFT_INDEX, LISTING_URL_TEMPLATE.format(page=1)):
+        try:
+            articles = extract_listing_articles(fetch_html(session, url, verify_ssl=verify_ssl))
+            if not articles:
+                raise ValueError("No VIB draft cards on first page")
+            return articles
+        except (requests.RequestException, ValueError):
+            if url != DRAFT_INDEX:
+                raise
+            time.sleep(POLITE_DELAY_SECONDS)
+
+
 def crawl_vibonline(
     days: Optional[int] = 1,
     date_from: Optional[str] = None,
@@ -406,23 +421,24 @@ def crawl_vibonline(
         try:
             url = LISTING_URL_TEMPLATE.format(page=page)
             logging.info("Fetching VibOnline page=%s", page)
-            html = fetch_html(session, url, verify_ssl=verify_ssl)
-            listing_articles = extract_listing_articles(html)
+            if page == 1:
+                listing_articles = first_page(session, verify_ssl)
+            else:
+                html = fetch_html(session, url, verify_ssl=verify_ssl)
+                listing_articles = extract_listing_articles(html)
 
             if not listing_articles:
                 logging.info("No articles found on page=%s", page)
                 break
 
-            should_stop = False
+            should_stop = all(is_older_than_window(a, start_date) for a in listing_articles)
 
             for listing_article in listing_articles:
                 if len(results) >= max_articles:
                     break
 
                 if is_older_than_window(listing_article, start_date):
-                    logging.info("Stop at old draft date: %s", listing_article.title)
-                    should_stop = True
-                    break
+                    continue
 
                 if listing_article.url in seen_links:
                     continue
@@ -457,6 +473,8 @@ def crawl_vibonline(
                 break
 
         except Exception as exc:
+            if page == 1:
+                raise
             logging.warning("Failed page=%s: %s", page, exc)
             break
 

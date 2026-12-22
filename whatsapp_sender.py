@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 from crawlers.common.keywords import is_relevant_text
+from crawlers.common.tracking import document_key, is_calendar_item
 from crawlers.moj import (
     APPRAISAL_DAYS, APPRAISAL_OUTPUT, canonicalize_url, is_appraisal_category,
     matches_appraisal_keywords,
@@ -173,8 +174,8 @@ def filter_items_by_window(items: List[Dict], window: str, now: Optional[datetim
     first_day = now.date() - timedelta(days=APPRAISAL_DAYS - 1)
     for item in items:
         posted = parse_published_at(item.get("published_at", ""))
-        if is_appraisal(item):
-            # MOJ gives a calendar date only. Midnight is not a posting time.
+        if is_appraisal(item) or is_calendar_item(item):
+            # No posting time was provided. Midnight is not a cutoff.
             if posted and first_day <= posted.date() <= now.date():
                 selected.append(item)
         elif is_in_window(posted, start_at, end_at):
@@ -192,19 +193,23 @@ def format_crawled_item(item: Dict) -> str:
     summary = (item.get("summary_raw", "") or "").strip()
     url = (item.get("url", "") or "").strip()
 
-    if is_appraisal(item):
+    if is_appraisal(item) or is_calendar_item(item):
         posted = parse_published_at(published_at)
         date_label = posted.strftime("%d/%m/%Y") if posted else published_at
         description = summary or title
-        heading = "Tài liệu thẩm định" if title.rstrip(".") == description.rstrip(".") else title
+        same = title.rstrip(".") == description.rstrip(".")
+        heading = "Tài liệu thẩm định" if is_appraisal(item) and same else title
         sections = [
             f"📰 *{heading}*",
-            f"🏛️ {source}\n📅 {date_label}",
-            description,
+            f"🏛️ {source}" + (f"\n📅 {date_label}" if date_label else ""),
         ]
-        downloads = item.get("download_urls")
+        if heading.rstrip(".") != description.rstrip("."):
+            sections.append(description)
+        downloads = item.get("download_urls") or item.get("attachment_urls")
         if downloads:
-            sections.append("📎 *Tải xuống*\n" + "\n".join(downloads))
+            links = [link for link in dict.fromkeys(downloads) if link not in description]
+            if links:
+                sections.append("📎 *Tải xuống*\n" + "\n".join(links))
         sections.append(f"🔗 *Chi tiết*\n{url}")
         return "\n\n".join(sections)
 
@@ -228,7 +233,7 @@ def format_crawled_items(items: List[Dict]) -> List[str]:
     return [format_crawled_item(item) for item in items]
 
 
-def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime) -> None:
+def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, *, retry_missing=False) -> None:
     if now.tzinfo is None:
         now = now.replace(tzinfo=VN_TZ)
     today = now.astimezone(VN_TZ).date()
@@ -241,12 +246,19 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime) 
     history_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(history_path, timeout=60)) as db:
         db.execute("CREATE TABLE IF NOT EXISTS channels (channel TEXT PRIMARY KEY)")
+        db.execute("CREATE TABLE IF NOT EXISTS pending_items (url TEXT PRIMARY KEY, payload TEXT NOT NULL)")
         db.execute("""
             CREATE TABLE IF NOT EXISTS alerts (
                 channel TEXT NOT NULL, url TEXT NOT NULL, status TEXT NOT NULL,
                 PRIMARY KEY (channel, url)
             )
         """)
+        supplied = {canonicalize_url(item["url"]) for item in items if item.get("url")}
+        if retry_missing:
+            for url, payload in db.execute("SELECT url, payload FROM pending_items"):
+                item = json.loads(payload)
+                if url not in supplied and matches_appraisal_keywords(item.get("title", ""), item.get("summary_raw", "")):
+                    by_url[url] = item
         for channel_type, channel_id in CHANNELS.items():
             # Save the first scan before any network calls. A failed delivery
             # must still be pending if the next run is tomorrow.
@@ -258,6 +270,11 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime) 
                     posted = parse_published_at(item.get("published_at", ""))
                     status = "baseline" if first_scan and posted and posted.date() < today else "pending"
                     db.execute("INSERT OR IGNORE INTO alerts VALUES (?, ?, ?)", (channel_id, url, status))
+                    db.execute(
+                        "INSERT OR REPLACE INTO pending_items SELECT ?, ? WHERE EXISTS "
+                        "(SELECT 1 FROM alerts WHERE channel=? AND url=? AND status='pending')",
+                        (url, json.dumps(item, ensure_ascii=False), channel_id, url),
+                    )
 
             pending = db.execute(
                 "SELECT url FROM alerts WHERE channel = ? AND status = 'pending'", (channel_id,)
@@ -279,6 +296,9 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime) 
                         continue
                     db.execute("UPDATE alerts SET status = 'sent' WHERE channel = ? AND url = ?", (channel_id, url))
                 sleep(IDLE_BETWEEN_MESSAGES)
+        with db:
+            db.execute("DELETE FROM pending_items WHERE NOT EXISTS (SELECT 1 FROM alerts "
+                       "WHERE alerts.url=pending_items.url AND status='pending')")
 
 
 def matches_feed_topic(item: Dict) -> bool:
@@ -291,14 +311,63 @@ def matches_feed_topic(item: Dict) -> bool:
     return is_relevant_text(" ".join(str(item.get(field) or "") for field in fields))
 
 
+def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *, discovered=False) -> None:
+    """Share a durable per-document, per-channel queue with the regular digest."""
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=VN_TZ)
+    today = now.astimezone(VN_TZ).date()
+    state_dir.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(state_dir / "date_alerts.sqlite3", timeout=60)) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS deliveries (
+            channel TEXT, doc TEXT, payload TEXT, retry_after INTEGER DEFAULT 0,
+            PRIMARY KEY (channel, doc))""")
+        with db:
+            for item in items:
+                if not is_calendar_item(item) or is_appraisal(item) or not matches_feed_topic(item):
+                    continue
+                posted = parse_published_at(item.get("published_at") or "")
+                # An issuance date can be weeks earlier than its first appearance.
+                # Only the observer knows which older entries have just appeared.
+                if not discovered and (not posted or posted.date() != today):
+                    continue
+                payload = json.dumps(item, ensure_ascii=False)
+                for channel in CHANNELS.values():
+                    db.execute("INSERT OR IGNORE INTO deliveries(channel,doc,payload) VALUES (?,?,?)",
+                               (channel, document_key(item), payload))
+        for name, channel in CHANNELS.items():
+            due = db.execute("SELECT doc FROM deliveries WHERE channel=? AND payload IS NOT NULL "
+                             "AND retry_after<=? ORDER BY rowid", (channel, now.timestamp())).fetchall()
+            for (doc,) in due:
+                with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    row = db.execute("SELECT payload FROM deliveries WHERE channel=? AND doc=? AND retry_after<=?",
+                                     (channel, doc, now.timestamp())).fetchone()
+                    if not row or not row[0]:
+                        continue
+                    item = json.loads(row[0])
+                    if not matches_feed_topic(item):
+                        db.execute("DELETE FROM deliveries WHERE channel=? AND doc=?", (channel, doc))
+                        continue
+                    if try_send(format_crawled_item(item), name, channel):
+                        db.execute("UPDATE deliveries SET payload=NULL WHERE channel=? AND doc=?", (channel, doc))
+                    else:
+                        db.execute("UPDATE deliveries SET retry_after=? WHERE channel=? AND doc=?",
+                                   (int(now.timestamp()) + 240, channel, doc))
+                sleep(IDLE_BETWEEN_MESSAGES)
+
+
 def send_crawled_info_to_whatsapp(
     items: List[Dict], *, history_path: Path = APPRAISAL_HISTORY, now: Optional[datetime] = None
 ) -> None:
     appraisals = [item for item in items if is_appraisal(item)]
     if appraisals or Path(APPRAISAL_OUTPUT).is_file():
         send_appraisal_alerts(appraisals, history_path, now or datetime.now(VN_TZ))
+    others = [item for item in items if not is_appraisal(item)]
+    calendar = [item for item in others if is_calendar_item(item)]
+    if calendar or history_path.with_name("date_alerts.sqlite3").exists():
+        send_calendar_alerts(calendar, history_path.parent, now or datetime.now(VN_TZ))
     messages = format_crawled_items([
-        item for item in items if not is_appraisal(item) and matches_feed_topic(item)
+        item for item in others if not is_calendar_item(item) and matches_feed_topic(item)
     ])
 
     for channel_type, channel_id in CHANNELS.items():

@@ -15,6 +15,7 @@ import requests
 import urllib3
 from bs4 import BeautifulSoup
 
+from crawlers.common.dates import publication_time
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -161,7 +162,7 @@ def format_datetime(raw: Optional[str]) -> Optional[str]:
     parsed = try_parse_datetime(raw)
     if not parsed:
         return None
-    return parsed.strftime("%Y-%m-%d %H:%M")
+    return publication_time(parsed, raw)
 
 
 def extract_meta_content(soup: BeautifulSoup, *selectors: tuple[str, str]) -> str:

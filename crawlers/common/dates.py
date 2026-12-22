@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import logging
+import os
+import sys
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo
 
@@ -77,3 +81,25 @@ def is_within_days(
 
     cutoff = get_cutoff_datetime(days, now=now)
     return cutoff is None or parsed >= cutoff
+
+
+def record_calendar_source() -> None:
+    directory = os.getenv("LEGAL_CALENDAR_DISCOVERY")
+    if directory and sys.argv:
+        marker = Path(directory) / Path(sys.argv[0]).stem
+        try:
+            if not marker.exists():
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.touch()
+        except OSError:
+            logging.exception("Cannot register date-only feed %s", marker)
+
+
+def publication_time(parsed: datetime, raw: object) -> str:
+    """Preserve calendar dates without losing genuinely timed midnight posts."""
+    if parsed.hour == parsed.minute == 0 and not isinstance(raw, (float, int, datetime)):
+        text = str(raw or "").strip()
+        if ":" not in text and not text.isdigit():
+            record_calendar_source()
+            return parsed.date().isoformat()
+    return parsed.strftime("%Y-%m-%d %H:%M")

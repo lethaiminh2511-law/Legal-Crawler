@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Optional
 from urllib.parse import urljoin
@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from crawlers.common.dates import publication_time
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -68,6 +69,7 @@ class ParsedArticle:
     published_at: Optional[str]
     summary_raw: str
     category_id: int
+    download_urls: list[str] = field(default_factory=list)
 
 
 def clean_text(text: Optional[Any]) -> str:
@@ -124,7 +126,7 @@ def format_datetime(raw: Optional[Any]) -> Optional[str]:
     parsed = try_parse_datetime(raw)
     if not parsed:
         return None
-    return parsed.strftime("%Y-%m-%d %H:%M")
+    return publication_time(parsed, raw)
 
 
 def first_present(record: dict[str, Any], keys: list[str]) -> Any:
@@ -220,6 +222,7 @@ def parse_article_record(record: dict[str, Any], category_id: int) -> ParsedArti
             ],
         )
     )
+    is_draft = category_id == DRAFT_DOCUMENT_CATEGORY_ID
     published_at = format_datetime(
         first_present(
             record,
@@ -237,13 +240,23 @@ def parse_article_record(record: dict[str, Any], category_id: int) -> ParsedArti
                 "date",
                 "displayDate",
                 "display_date",
+                *(["consultationStart"] if is_draft else []),
             ],
         )
     )
 
+    slug = clean_text(record.get("slug"))
+    url = build_article_url(record)
+    if is_draft and slug and re.fullmatch(r"[\w-]+", slug):
+        url = BASE_SITE_URL + "chinh-sach-phap-luat/lay-y-kien-du-thao/" + slug
+    files = [
+        f["url"] for f in record.get("attachedFiles") or []
+        if isinstance(f, dict) and str(f.get("url")).startswith("https://bocongan.gov.vn/media/")
+    ]
     return ParsedArticle(
         title=title,
-        url=build_article_url(record),
+        url=url,
+        download_urls=files,
         source=SOURCE_NAME,
         published_at=published_at,
         summary_raw=summary_raw,
@@ -291,6 +304,7 @@ def article_to_json_dict(article: ParsedArticle) -> dict[str, Any]:
         "published_at": article.published_at,
         "summary_raw": article.summary_raw,
         "category_id": article.category_id,
+        **({"download_urls": article.download_urls} if article.download_urls else {}),
     }
 
 

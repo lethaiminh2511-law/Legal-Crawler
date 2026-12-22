@@ -1,3 +1,4 @@
+import os
 import sys
 import subprocess
 from pathlib import Path
@@ -115,4 +116,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # Record mixed feeds even if today's undated-time posts fail the topic filter.
+    os.environ["LEGAL_CALENDAR_DISCOVERY"] = ".state/calendar_sources"
     main()

@@ -443,3 +443,33 @@ uv run pytest
 - Per-record failures are logged without stopping the whole crawler.
 - No network work runs at import time.
 - Tests cover the source-specific parser/API behavior without live network.
+
+## Date-only publications and five-minute checks
+
+Keep a date as `YYYY-MM-DD` if the source gives no publication time. Use
+`crawlers.common.dates.publication_time(parsed, raw)` when a feed contains
+both forms. A real midnight timestamp stays `YYYY-MM-DD 00:00`.
+
+For a date-only section, register the listing in `date_watch.PAGES` and
+implement its listing parser, pagination and optional detail extraction.
+Use `crawlers.common.tracking.is_calendar_item` for sections that display
+an issue date or consultation date even when a detail API has a timestamp.
+For a mixed feed, add the crawl function and first-page options to
+`date_watch.MIXED`. The regular runner registers a feed after it encounters
+a bare date, even if that article fails the topic filter. The fast job reads
+the listings directly and leaves the regular JSON feeds intact.
+
+Both watchers run every five minutes under separate locks. Only
+`moj_watch.py` sends alerts for MOJ appraisal documents. A new listing
+identifier can trigger an alert even with an older issue date. On a fresh
+installation, existing older posts establish the baseline. Posts dated
+today remain eligible. A topic match is required in all cases.
+
+Keep the entire `.state/` directory when updating the server. It contains
+listing snapshots, retry payloads and per-channel delivery history.
+Run `python date_watch.py --check` from the repository root to check the
+12 priority listings without sending messages or changing state. A nonzero
+exit indicates at least one failed listing. Check `logs/date-watch.log` and
+`logs/moj-watch.log` for failures, missing pages and delayed deliveries.
+A successful listing check does not verify WhatsApp delivery or the text
+inside attachments.
