@@ -76,15 +76,19 @@ class WatchTest(unittest.TestCase):
         self.run_at(5)
         self.send.assert_not_called()
 
-    def test_poll_requires_both_keywords_even_with_cached_details(self):
+    def test_poll_sends_topic_only_and_both_once_even_with_cached_details(self):
         self.listing = card("generic", "Dự thảo Nghị định về hộ tịch") + card("topic", "Cạnh tranh")
         self.run_at(0)
+        self.assertEqual(self.send.call_count, 2)
         self.run_at(5)
-        self.send.assert_not_called()
-        self.listing += card("related", "Nghị định hướng dẫn Luật Cạnh tranh", "23/12/2026")
-        self.run_at(10)
         self.assertEqual(self.send.call_count, 2)
         for call in self.send.call_args_list:
+            self.assertIn("/topic.html", call.args[0])
+            self.assertIn(FILE, call.args[0])
+        self.listing += card("related", "Nghị định hướng dẫn Luật Cạnh tranh", "23/12/2026")
+        self.run_at(10)
+        self.assertEqual(self.send.call_count, 4)
+        for call in self.send.call_args_list[2:]:
             self.assertIn("Luật Cạnh tranh", call.args[0])
             self.assertIn(FILE, call.args[0])
 

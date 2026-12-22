@@ -40,6 +40,13 @@ class CommonUtilsTest(unittest.TestCase):
     def test_is_within_days_keeps_unknown_dates(self):
         self.assertTrue(is_within_days(None, 7))
 
+    def test_topic_is_required_and_legal_terms_are_optional(self):
+        self.assertTrue(is_relevant_text("Đầu tư cho R&D"))
+        self.assertTrue(is_relevant_text("Nghị định về cạnh tranh"))
+        self.assertFalse(is_relevant_text("Dự thảo Nghị định"))
+        self.assertFalse(is_relevant_text("Lịch công tác"))
+        self.assertFalse(is_relevant_text("Đầu tư cho R&D", require_legal_keyword=True))
+
     def test_keyword_relevance_can_require_legal_and_topic_hits(self):
         text = "Dự thảo nghị định về dữ liệu cá nhân"
         self.assertEqual(keyword_hits(text, ["nghị định", "thông tư"]), ["nghị định"])
@@ -48,6 +55,7 @@ class CommonUtilsTest(unittest.TestCase):
                 text,
                 legal_keywords=["nghị định"],
                 topic_keywords=["dữ liệu cá nhân"],
+                require_legal_keyword=True,
             )
         )
         self.assertFalse(

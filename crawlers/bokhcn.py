@@ -421,7 +421,7 @@ def legal_article_to_json_dict(article: ParsedArticle) -> dict[str, Optional[str
 
 def is_relevant_article(
     article: ParsedArticle,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
 ) -> bool:
     searchable_text = " ".join(
@@ -539,7 +539,7 @@ def crawl_bo_khoa_hoc_cong_nghe(
     days: Optional[int] = 1,
     max_articles: int = 50,
     filter_relevant: bool = True,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
     max_timeline_pages: int = DEFAULT_TIMELINE_MAX_PAGES,
 ) -> list[dict[str, Optional[str]]]:
@@ -669,7 +669,7 @@ def main() -> None:
         days=args.days,
         max_articles=args.max_articles,
         filter_relevant=True,
-        require_legal_keyword=True,
+        require_legal_keyword=False,
         require_topic_keyword=True,
     )
 

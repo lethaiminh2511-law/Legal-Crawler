@@ -36,7 +36,7 @@ class BvhttdlCrawlerTest(unittest.TestCase):
             ],
         )
 
-    def test_crawl_keeps_draft_feedback_page_without_topic_keyword(self):
+    def test_crawl_skips_draft_feedback_page_without_topic_keyword(self):
         listing_html = """
             <article class="gyk-item">
               <div class="gyk-deadline">Thời hạn: <span>15/07/2026 - 13/08/2026</span></div>
@@ -93,18 +93,13 @@ class BvhttdlCrawlerTest(unittest.TestCase):
                         filter_relevant=True,
                     )
 
-        self.assertEqual(len(results), 1)
-        self.assertEqual(
-            results[0]["url"],
-            "https://bvhttdl.gov.vn/y-kien-cho-van-ban-du-thao?dtid=7726",
-        )
-        self.assertEqual(results[0]["published_at"], "2026-07-13 00:00")
+        self.assertEqual(results, [])
 
     def test_crawl_parses_plain_draft_feedback_page_deadline(self):
         listing_html = """
             <a href="/y-kien-cho-van-ban-du-thao?dtid=7726">
                 Lấy ý kiến dự thảo Hồ sơ Thông tư sửa đổi, bổ sung một số điều
-                của Thông tư số 02/2019/TT-BTTTT ngày 08/3/2019
+                của Thông tư về quyền tác giả
             </a>
         """
         article_html = """
@@ -112,7 +107,7 @@ class BvhttdlCrawlerTest(unittest.TestCase):
               <body>
                 <h1>
                   Lấy ý kiến dự thảo Hồ sơ Thông tư sửa đổi, bổ sung một số điều
-                  của Thông tư số 02/2019/TT-BTTTT ngày 08/3/2019
+                  của Thông tư về quyền tác giả
                 </h1>
                 <div>Thời hạn: 13/07/2026 - 23/07/2026</div>
               </body>
@@ -141,6 +136,7 @@ class BvhttdlCrawlerTest(unittest.TestCase):
             results[0]["url"],
             "https://bvhttdl.gov.vn/y-kien-cho-van-ban-du-thao?dtid=7726",
         )
+        self.assertEqual(results[0]["published_at"], "2026-07-13 00:00")
 
     def test_crawl_keeps_draft_when_deadline_start_is_on_or_before_target_date(self):
         listing_html = """

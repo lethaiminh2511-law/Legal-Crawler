@@ -19,7 +19,7 @@ from bs4 import BeautifulSoup
 if __package__ is None or __package__ == "":
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, keyword_hits
+from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -364,18 +364,17 @@ def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
 
 def is_relevant_article(
     article: ParsedArticle,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
 ) -> bool:
     searchable_text = " ".join([article.title, article.summary_raw])
-    legal_hits = keyword_hits(searchable_text, LEGAL_KEYWORDS)
-    topic_hits = keyword_hits(searchable_text, TOPIC_KEYWORDS)
-
-    if require_legal_keyword and not legal_hits:
-        return False
-    if require_topic_keyword and not topic_hits:
-        return False
-    return True
+    return is_relevant_text(
+        searchable_text,
+        legal_keywords=LEGAL_KEYWORDS,
+        topic_keywords=TOPIC_KEYWORDS,
+        require_legal_keyword=require_legal_keyword,
+        require_topic_keyword=require_topic_keyword,
+    )
 
 
 def get_start_date(days: Optional[int], now: Optional[datetime] = None) -> Optional[datetime.date]:
@@ -459,7 +458,7 @@ def crawl_ubndhn(
     max_pages: int = 5,
     category_urls: Optional[list[str]] = None,
     filter_relevant: bool = True,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
     fetch_details: bool = True,
     session: Optional[requests.Session] = None,
@@ -621,7 +620,7 @@ def main() -> None:
         max_pages=args.max_pages,
         category_urls=parse_category_urls(args.category_urls),
         filter_relevant=True,
-        require_legal_keyword=True,
+        require_legal_keyword=False,
         require_topic_keyword=True,
         fetch_details=not args.no_detail,
     )

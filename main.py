@@ -3,7 +3,7 @@ import subprocess
 from pathlib import Path
 import traceback
 
-from crawlers.moj import APPRAISAL_DAYS, APPRAISAL_OUTPUT, APPRAISAL_URL
+from crawlers.moj import APPRAISAL_DAYS, APPRAISAL_OUTPUT, APPRAISAL_URL, DEFAULT_PREFIXES as MOJ_PREFIXES
 from whatsapp_sender import resolve_window
 
 
@@ -53,6 +53,12 @@ def run_crawlers(*, appraisals_only: bool = False):
             ]
         else:
             crawler_args = get_crawler_args(crawler_file, selected_window)
+            if crawler_file.name == "moj.py":
+                # The appraisal feed has its own seven-day window and output.
+                regular = [url for url in MOJ_PREFIXES if url != APPRAISAL_URL]
+                if not regular:
+                    continue
+                crawler_args.extend(["--prefixes", ",".join(regular)])
 
         try:
             subprocess.run(
@@ -101,7 +107,8 @@ def run_whatsapp_sender():
 
 
 def main():
-    # Keep the existing JSON feeds for other sources.
+    if not run_crawlers():
+        print("⚠️ Some sources failed. Continuing with the available feeds.")
     if not run_crawlers(appraisals_only=True):
         print("⚠️ MOJ appraisal refresh failed. Sending available feeds.")
     run_whatsapp_sender()

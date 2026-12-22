@@ -15,7 +15,7 @@ import requests
 import urllib3
 from bs4 import BeautifulSoup
 
-from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, keyword_hits
+from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -272,21 +272,18 @@ def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
 
 def is_relevant_article(
     article: ParsedArticle,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
 ) -> bool:
     searchable_text = " ".join([article.title, article.summary_raw])
 
-    legal_hits = keyword_hits(searchable_text, LEGAL_KEYWORDS)
-    topic_hits = keyword_hits(searchable_text, TOPIC_KEYWORDS)
-
-    if require_legal_keyword and not legal_hits:
-        return False
-
-    if require_topic_keyword and not topic_hits:
-        return False
-
-    return True
+    return is_relevant_text(
+        searchable_text,
+        legal_keywords=LEGAL_KEYWORDS,
+        topic_keywords=TOPIC_KEYWORDS,
+        require_legal_keyword=require_legal_keyword,
+        require_topic_keyword=require_topic_keyword,
+    )
 
 
 def get_start_date(days: Optional[int]) -> Optional[datetime.date]:
@@ -363,7 +360,7 @@ def crawl_ipvn(
     items_per_page: int = DEFAULT_ITEMS_PER_PAGE,
     max_pages_per_prefix: int = 5,
     filter_relevant: bool = True,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
     fetch_details: bool = True,
     verify_ssl: bool = False,
@@ -559,7 +556,7 @@ def main() -> None:
         items_per_page=args.items_per_page,
         max_pages_per_prefix=args.max_pages_per_prefix,
         filter_relevant=True,
-        require_legal_keyword=True,
+        require_legal_keyword=False,
         require_topic_keyword=True,
         fetch_details=not args.no_detail,
         verify_ssl=args.verify_ssl,

@@ -1,4 +1,5 @@
 import unittest
+from datetime import datetime
 from unittest.mock import patch
 
 from crawlers import bocongan
@@ -50,6 +51,9 @@ class BoCongAnCrawlerTest(unittest.TestCase):
         )
 
     def test_crawl_fetches_draft_documents_from_run_date_with_size_20(self):
+        # Keep the seven-day local filter on the same date as the mocked API.
+        clock = self.enterContext(patch.object(bocongan, "datetime", wraps=datetime))
+        clock.now.return_value = datetime(2026, 8, 21, 10, tzinfo=bocongan.VN_TZ)
         requested_sizes = []
 
         def fake_fetch_draft_document_page(session, page, size, start_from):
@@ -62,7 +66,17 @@ class BoCongAnCrawlerTest(unittest.TestCase):
                     "url": "/du-thao-nghi-dinh-du-lieu-ca-nhan",
                     "summary": "Lấy ý kiến bảo vệ dữ liệu cá nhân",
                     "createdAt": "2026-08-21 09:00:00",
-                }
+                },
+                {
+                    "title": "Đầu tư cho R&D",
+                    "url": "/dau-tu-rd",
+                    "createdAt": "2026-08-21 09:10:00",
+                },
+                {
+                    "title": "Dự thảo Nghị định về thi đua",
+                    "url": "/thi-dua",
+                    "createdAt": "2026-08-21 09:20:00",
+                },
             ]
 
         with patch.object(bocongan.requests, "Session", return_value=FakeSession()):
@@ -81,7 +95,8 @@ class BoCongAnCrawlerTest(unittest.TestCase):
                         )
 
         self.assertEqual(requested_sizes, [20])
-        self.assertEqual(len(articles), 1)
+        self.assertEqual(len(articles), 2)
+        self.assertEqual(articles[1]["title"], "Đầu tư cho R&D")
         self.assertEqual(
             articles[0]["url"],
             "https://bocongan.gov.vn/du-thao-nghi-dinh-du-lieu-ca-nhan",

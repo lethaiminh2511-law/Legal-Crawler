@@ -154,16 +154,12 @@ def is_relevant_text(
     text: str,
     legal_keywords: list[str] | None = None,
     topic_keywords: list[str] | None = None,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
 ) -> bool:
-    legal_hits = keyword_hits(text, legal_keywords or LEGAL_KEYWORDS)
-    topic_hits = keyword_hits(text, topic_keywords or TOPIC_KEYWORDS)
-
-    if require_legal_keyword and not legal_hits:
+    """By default a topic is both necessary and sufficient for an alert."""
+    if require_topic_keyword and not keyword_hits(text, topic_keywords or TOPIC_KEYWORDS):
         return False
-
-    if require_topic_keyword and not topic_hits:
+    if require_legal_keyword and not keyword_hits(text, legal_keywords or LEGAL_KEYWORDS):
         return False
-
     return True

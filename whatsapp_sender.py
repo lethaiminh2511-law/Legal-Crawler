@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
+from crawlers.common.keywords import is_relevant_text
 from crawlers.moj import (
     APPRAISAL_DAYS, APPRAISAL_OUTPUT, canonicalize_url, is_appraisal_category,
     matches_appraisal_keywords,
@@ -280,13 +281,25 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime) 
                 sleep(IDLE_BETWEEN_MESSAGES)
 
 
+def matches_feed_topic(item: Dict) -> bool:
+    # Older JSON can predate the current filter. Keep the searchable document
+    # metadata from each crawler, excluding site names, URLs and file names.
+    fields = (
+        "title", "summary_raw", "document_type", "status", "category",
+        "issuing_agency", "document_number", "code", "agency",
+    )
+    return is_relevant_text(" ".join(str(item.get(field) or "") for field in fields))
+
+
 def send_crawled_info_to_whatsapp(
     items: List[Dict], *, history_path: Path = APPRAISAL_HISTORY, now: Optional[datetime] = None
 ) -> None:
     appraisals = [item for item in items if is_appraisal(item)]
     if appraisals or Path(APPRAISAL_OUTPUT).is_file():
         send_appraisal_alerts(appraisals, history_path, now or datetime.now(VN_TZ))
-    messages = format_crawled_items([item for item in items if not is_appraisal(item)])
+    messages = format_crawled_items([
+        item for item in items if not is_appraisal(item) and matches_feed_topic(item)
+    ])
 
     for channel_type, channel_id in CHANNELS.items():
         if messages:

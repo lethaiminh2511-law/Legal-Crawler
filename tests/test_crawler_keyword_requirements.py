@@ -1,11 +1,13 @@
 import inspect
+import sys
+import tempfile
 import unittest
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 from unicodedata import normalize
+from unittest.mock import patch
 
-from crawlers.bokhcn import crawl_bo_khoa_hoc_cong_nghe
 from crawlers.bokhcn import is_relevant_article as is_relevant_bokhcn
 from crawlers.common.models import ParsedArticle as CommonArticle
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, keyword_hits
@@ -13,7 +15,6 @@ from crawlers.moj import APPRAISAL_URL
 from crawlers.duthaoonline import ParsedArticle as DuthaoOnlineArticle
 from crawlers.duthaoonline import is_relevant_article as is_relevant_duthaoonline
 from crawlers.vbdt_hcm import ParsedArticle as VbdtHcmArticle
-from crawlers.vbdt_hcm import crawl_vbdt_hcm
 from crawlers.vbdt_hcm import is_relevant_article as is_relevant_vbdt_hcm
 from crawlers.vibonline import ParsedArticle as VibOnlineArticle
 from crawlers.vibonline import is_relevant_article as is_relevant_vibonline
@@ -29,7 +30,7 @@ class CrawlerKeywordRequirementsTest(unittest.TestCase):
                 self.assertIn(topic, keyword_hits(topic.upper(), TOPIC_KEYWORDS))
         self.assertEqual(keyword_hits("R&D, r & d, R&amp;D", TOPIC_KEYWORDS), ["R&D"])
 
-    def test_new_topics_require_legal_context_across_sources(self):
+    def test_topic_is_required_and_sufficient_across_sources(self):
         # Blank source metadata prevents category names from satisfying either group.
         item = SimpleNamespace(
             source="", category="", category_url="", document_type="", status="",
@@ -44,7 +45,12 @@ class CrawlerKeywordRequirementsTest(unittest.TestCase):
             ("Dự thảo", "quỹ R&amp;D", True),
             ("Dự thảo", "R&Digital và HR&D", False),
             ("Nghị định", "kế hoạch chung", False),
-            ("Công nghiệp bán dẫn", "Công nghệ số trọng điểm và R&D", False),
+            ("Công nghiệp bán dẫn", "", True),
+            ("Tin mới", "Công nghệ số trọng điểm", True),
+            ("Đầu tư cho R&D", "", True),
+            ("Tin mới", "Quỹ r & d", True),
+            ("Tin mới", "Phát triển nền tảng số", True),
+            ("Lịch công tác", "Kế hoạch chung", False),
         ]
         for path in sorted(Path("crawlers").glob("*.py")):
             if path.name == "__init__.py":
@@ -59,7 +65,7 @@ class CrawlerKeywordRequirementsTest(unittest.TestCase):
                         item.title, item.summary_raw = title, summary
                         self.assertEqual(matches(item), expected)
 
-    def test_draft_crawlers_require_legal_and_topic_keywords_by_default(self):
+    def test_draft_crawlers_require_only_a_topic_by_default(self):
         cases = [
             (
                 is_relevant_bokhcn,
@@ -174,10 +180,10 @@ class CrawlerKeywordRequirementsTest(unittest.TestCase):
         for relevance_check, legal_only, topic_only, both in cases:
             with self.subTest(crawler=relevance_check.__module__):
                 self.assertFalse(relevance_check(legal_only))
-                self.assertFalse(relevance_check(topic_only))
+                self.assertTrue(relevance_check(topic_only))
                 self.assertTrue(relevance_check(both))
 
-    def test_vbcp_requires_legal_and_topic_keywords_by_default(self):
+    def test_vbcp_requires_only_a_topic_by_default(self):
         legal_only = ParsedDocument(
             title="Nghị định mới",
             url="https://example.test/legal-only",
@@ -201,14 +207,28 @@ class CrawlerKeywordRequirementsTest(unittest.TestCase):
         )
 
         self.assertFalse(is_relevant_document(legal_only))
-        self.assertFalse(is_relevant_document(topic_only))
+        self.assertTrue(is_relevant_document(topic_only))
         self.assertTrue(is_relevant_document(both))
 
-    def test_crawler_entrypoints_filter_relevance_by_default(self):
-        for crawler in (crawl_bo_khoa_hoc_cong_nghe, crawl_vbdt_hcm):
-            with self.subTest(crawler=crawler.__module__):
-                signature = inspect.signature(crawler)
-                self.assertIs(signature.parameters["filter_relevant"].default, True)
+    def test_crawler_entrypoints_and_cli_require_only_a_topic(self):
+        expected = {"filter_relevant": True, "require_legal_keyword": False, "require_topic_keyword": True}
+        for path in sorted(Path("crawlers").glob("*.py")):
+            if path.name == "__init__.py":
+                continue
+            source = import_module(f"crawlers.{path.stem}")
+            [crawler] = [fn for name, fn in inspect.getmembers(source, inspect.isfunction)
+                         if name.startswith("crawl_")]
+            signature = inspect.signature(crawler)
+            with self.subTest(source=path.stem, mode="default"):
+                self.assertEqual({key: signature.parameters[key].default for key in expected}, expected)
+            with self.subTest(source=path.stem, mode="CLI"), tempfile.TemporaryDirectory() as tmp:
+                argv = [str(path), "--output", str(Path(tmp) / "articles.json")]
+                with patch.object(sys, "argv", argv), patch.object(source, crawler.__name__, return_value=[]) as run:
+                    source.main()
+                run.assert_called_once()
+                args = signature.bind(*run.call_args.args, **run.call_args.kwargs)
+                args.apply_defaults()
+                self.assertEqual({key: args.arguments[key] for key in expected}, expected)
 
     def test_crawler_cli_paths_do_not_disable_keyword_filtering(self):
         forbidden_patterns = [
