@@ -13,7 +13,10 @@ from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 
-from crawlers.moj import APPRAISAL_DAYS, APPRAISAL_OUTPUT, canonicalize_url, is_appraisal_category
+from crawlers.moj import (
+    APPRAISAL_DAYS, APPRAISAL_OUTPUT, canonicalize_url, is_appraisal_category,
+    matches_appraisal_keywords,
+)
 
 load_dotenv()
 
@@ -228,7 +231,12 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime) 
     if now.tzinfo is None:
         now = now.replace(tzinfo=VN_TZ)
     today = now.astimezone(VN_TZ).date()
-    by_url = {canonicalize_url(item["url"]): item for item in items if item.get("url")}
+    # Recheck old JSON feeds and pending retries against the current keyword lists.
+    by_url = {
+        canonicalize_url(item["url"]): item
+        for item in items
+        if item.get("url") and matches_appraisal_keywords(item.get("title", ""), item.get("summary_raw", ""))
+    }
     history_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(history_path, timeout=60)) as db:
         db.execute("CREATE TABLE IF NOT EXISTS channels (channel TEXT PRIMARY KEY)")

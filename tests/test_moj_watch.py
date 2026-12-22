@@ -27,7 +27,7 @@ class WatchTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
-        self.listing = card("one", "Dự thảo Thông tư")
+        self.listing = card("one", "Dự thảo Thông tư về dữ liệu cá nhân")
         self.calls = []
         self.enterContext(patch.object(moj, "fetch_html", side_effect=self.fetch))
         self.enterContext(patch.object(moj.time, "sleep"))
@@ -58,7 +58,7 @@ class WatchTest(unittest.TestCase):
     def test_new_article_after_midnight_and_shared_history_with_regular_sender(self):
         self.run_at(0)
         self.calls.clear()
-        self.listing += card("two", "Dự thảo mới", "23/12/2026")
+        self.listing += card("two", "Dự thảo về thương mại điện tử", "23/12/2026")
         self.run_at(5)
         self.assertEqual(len(self.calls), 2)
         self.assertTrue(self.calls[-1].endswith("/two.html"))
@@ -75,6 +75,18 @@ class WatchTest(unittest.TestCase):
         self.run_at(0)
         self.run_at(5)
         self.send.assert_not_called()
+
+    def test_poll_requires_both_keywords_even_with_cached_details(self):
+        self.listing = card("generic", "Dự thảo Nghị định về hộ tịch") + card("topic", "Cạnh tranh")
+        self.run_at(0)
+        self.run_at(5)
+        self.send.assert_not_called()
+        self.listing += card("related", "Nghị định hướng dẫn Luật Cạnh tranh", "23/12/2026")
+        self.run_at(10)
+        self.assertEqual(self.send.call_count, 2)
+        for call in self.send.call_args_list:
+            self.assertIn("Luật Cạnh tranh", call.args[0])
+            self.assertIn(FILE, call.args[0])
 
     def test_retry_only_failed_channel_on_next_unchanged_poll(self):
         self.send.side_effect = [requests.Timeout(), {"id": "ok"}, {"id": "retry"}]

@@ -15,7 +15,7 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup, Tag
 
-from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS
+from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -426,21 +426,40 @@ def keyword_hits(text: str, keywords: list[str]) -> list[str]:
     return sorted(set(hits))
 
 
+def matches_appraisal_keywords(
+    title: str,
+    summary_raw: str,
+    *,
+    require_legal_keyword: bool = True,
+    require_topic_keyword: bool = True,
+) -> bool:
+    """Require both a legal term and a tracked topic in the article itself."""
+    text = unicodedata.normalize("NFC", f"{title or ''} {summary_raw or ''}")
+    return is_relevant_text(
+        text,
+        legal_keywords=LEGAL_KEYWORDS,
+        topic_keywords=TOPIC_KEYWORDS,
+        require_legal_keyword=require_legal_keyword,
+        require_topic_keyword=require_topic_keyword,
+    )
+
+
 def is_relevant_article(
     article: ParsedArticle,
     require_legal_keyword: bool = True,
     require_topic_keyword: bool = True,
 ) -> bool:
-    searchable_text = " ".join([article.title, article.summary_raw])
-    appraisal = is_appraisal_category(article.category_url)
-    if appraisal:
-        searchable_text = unicodedata.normalize("NFC", searchable_text)
+    if is_appraisal_category(article.category_url):
+        return matches_appraisal_keywords(
+            article.title,
+            article.summary_raw,
+            require_legal_keyword=require_legal_keyword,
+            require_topic_keyword=require_topic_keyword,
+        )
 
+    searchable_text = " ".join([article.title, article.summary_raw])
     legal_hits = keyword_hits(searchable_text, LEGAL_KEYWORDS)
     topic_hits = keyword_hits(searchable_text, TOPIC_KEYWORDS)
-
-    if appraisal and require_legal_keyword and require_topic_keyword:
-        return bool(legal_hits or topic_hits)
 
     if require_legal_keyword and not legal_hits:
         return False
