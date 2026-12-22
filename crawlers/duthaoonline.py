@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 
-from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS
+from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, keyword_hits
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -125,10 +125,6 @@ def clean_text(text: Optional[str]) -> str:
     text = text.replace("\ufeff", "").replace("\xa0", " ")
     text = re.sub(r"\s+", " ", text)
     return text.strip()
-
-
-def normalize_for_search(text: str) -> str:
-    return clean_text(text).lower()
 
 
 def fetch_html(session: requests.Session, url: str, **kwargs: object) -> str:
@@ -311,18 +307,6 @@ def fetch_listing_page(
 
     headers = {**AJAX_HEADERS, "referer": source_config.page_url}
     return fetch_html(session, source_config.page_url, params=params, headers=headers)
-
-
-def keyword_hits(text: str, keywords: list[str]) -> list[str]:
-    haystack = normalize_for_search(text)
-    hits = []
-
-    for keyword in keywords:
-        kw = normalize_for_search(keyword)
-        if kw and kw in haystack:
-            hits.append(keyword)
-
-    return sorted(set(hits))
 
 
 def is_relevant_article(

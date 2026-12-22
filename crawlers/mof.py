@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS
+from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, keyword_hits
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -66,10 +66,6 @@ def clean_text(text: Optional[Any]) -> str:
     text = str(text).replace("\xa0", " ")
     text = re.sub(r"\s+", " ", text)
     return text.strip()
-
-
-def normalize_for_search(text: str) -> str:
-    return clean_text(text).lower()
 
 
 def canonicalize_url(url: str) -> str:
@@ -238,18 +234,6 @@ def fetch_listing_page(
     )
     response.raise_for_status()
     return response.json()
-
-
-def keyword_hits(text: str, keywords: list[str]) -> list[str]:
-    haystack = normalize_for_search(text)
-    hits = []
-
-    for keyword in keywords:
-        kw = normalize_for_search(keyword)
-        if kw and kw in haystack:
-            hits.append(keyword)
-
-    return sorted(set(hits))
 
 
 def is_relevant_article(
