@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup
+from crawlers.common.dates import publication_time
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 
 
@@ -147,7 +148,7 @@ def extract_published_at(soup: BeautifulSoup) -> Optional[str]:
     if meta_date:
         parsed = try_parse_datetime(meta_date)
         if parsed:
-            return parsed.strftime("%Y-%m-%d %H:%M")
+            return publication_time(parsed, meta_date)
 
     # 2. Thử lấy từ thẻ time
     time_tag = soup.find("time")
@@ -155,7 +156,7 @@ def extract_published_at(soup: BeautifulSoup) -> Optional[str]:
         time_text = clean_text(time_tag.get("datetime") or time_tag.get_text(" "))
         parsed = try_parse_datetime(time_text)
         if parsed:
-            return parsed.strftime("%Y-%m-%d %H:%M")
+            return publication_time(parsed, time_text)
 
     # 3. Fallback: regex trong text toàn trang, dạng 15/06/2026 16:36
     page_text = clean_text(soup.get_text(" "))
@@ -164,7 +165,7 @@ def extract_published_at(soup: BeautifulSoup) -> Optional[str]:
         raw = f"{match.group(1)} {match.group(2)}"
         parsed = try_parse_datetime(raw)
         if parsed:
-            return parsed.strftime("%Y-%m-%d %H:%M")
+            return publication_time(parsed, raw)
 
     return None
 

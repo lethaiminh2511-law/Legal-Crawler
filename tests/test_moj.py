@@ -98,7 +98,7 @@ class MojCrawlerTest(unittest.TestCase):
             articles[0].url,
             "https://moj.gov.vn/portal/tin-tuc/chi-tiet/du-an-luat-do-thi-dac-biet-th4xod7c7f.html",
         )
-        self.assertEqual(articles[0].published_at, "2026-06-24 00:00")
+        self.assertEqual(articles[0].published_at, "2026-06-24")
         self.assertEqual(
             articles[0].summary_raw,
             "Xây dựng cơ chế, chính sách đặc thù cho Thành phố Hồ Chí Minh.",
@@ -113,7 +113,7 @@ class MojCrawlerTest(unittest.TestCase):
             article.title,
             "Dự án Luật Đô thị đặc biệt: Xây dựng cơ chế, chính sách đặc thù",
         )
-        self.assertEqual(article.published_at, "2026-06-24 00:00")
+        self.assertEqual(article.published_at, "2026-06-24")
         self.assertEqual(article.summary_raw, "Chi tiết về dự án luật và chính sách mới.")
         self.assertEqual(article.category_url, fallback.category_url)
 

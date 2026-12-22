@@ -99,6 +99,40 @@ class WatchTest(unittest.TestCase):
         self.run_at(10)
         self.assertEqual([c.args[1] for c in self.send.call_args_list], ["A", "B", "A"])
 
+    def test_retry_just_failed_channel_after_card_disappears_and_site_fails(self):
+        self.send.side_effect = [requests.Timeout(), {"id": "ok"}, {"id": "retry"}]
+        self.run_at(0)
+        with patch.object(moj, "fetch_html", side_effect=requests.Timeout()):
+            with self.assertRaises(requests.Timeout):
+                self.run_at(5)
+        self.listing = card("other", "Chương trình làm việc")
+        self.run_at(10)
+        self.assertEqual([c.args[1] for c in self.send.call_args_list], ["A", "B", "A"])
+
+    def test_first_appearance_even_if_date_is_older_than_seven_days(self):
+        self.listing = card("old", "R&D", "01/10/2026")
+        self.run_at(0)
+        self.send.assert_not_called()
+        self.listing += card("new", "Công nghiệp bán dẫn", "02/10/2026")
+        self.run_at(5)
+        self.run_at(10)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertIn("/new.html", self.send.call_args.args[0])
+
+    def test_four_pinned_cards_and_ten_new_posts_do_not_hide_page_two(self):
+        pinned = "".join(card(f"pin{i}", "Công tác") for i in range(4))
+        self.listing = pinned + card("old", "Thông báo")
+        self.run_at(0)
+        self.listing = pinned + "".join(card(f"new{i}", "Tin mới") for i in range(10))
+        def fetch(session, url):
+            if "pageNumber=2&" in url:
+                return card("extra", "R&D") + card("old", "Thông báo")
+            return self.fetch(session, url)
+        with patch.object(moj, "fetch_html", side_effect=fetch):
+            self.run_at(5)
+        self.assertEqual(self.send.call_count, 2)
+        self.assertIn("/extra.html", self.send.call_args.args[0])
+
     def test_detail_failure_is_retried_before_marking_sent(self):
         def fail_detail(session, url):
             if "chi-tiet/" in url:

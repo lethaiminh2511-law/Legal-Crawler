@@ -92,7 +92,7 @@ class UbndhnCrawlerTest(unittest.TestCase):
             articles[0].url,
             "https://vanban.hanoi.gov.vn/van-ban-quy-pham-phap-luat/quyet-dinh-100-261746",
         )
-        self.assertEqual(articles[0].published_at, "2026-07-14 00:00")
+        self.assertEqual(articles[0].published_at, "2026-07-14")
         self.assertEqual(articles[0].summary_raw, "100/2026/QĐ-UBND")
         self.assertEqual(articles[0].category_url, category_url)
 

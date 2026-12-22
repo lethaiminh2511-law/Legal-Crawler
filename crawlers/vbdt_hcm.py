@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
+from crawlers.common.dates import publication_time
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -125,7 +126,7 @@ def format_datetime(raw: Optional[Any]) -> Optional[str]:
     parsed = try_parse_datetime(raw)
     if not parsed:
         return None
-    return parsed.strftime("%Y-%m-%d %H:%M")
+    return publication_time(parsed, raw)
 
 
 def format_summary_date(raw: Optional[Any]) -> str:

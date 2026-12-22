@@ -195,7 +195,7 @@ def fetch_postback_page(
 
 
 def find_grid_event_target(soup: BeautifulSoup) -> str:
-    for link in soup.select("tr.grid-pager a[href*='__doPostBack']"):
+    for link in soup.select("tr.grid-pager a[href*='__doPostBack'], tr.tr-pager a[href*='__doPostBack']"):
         href = link.get("href", "")
         match = POSTBACK_PATTERN.search(href)
         if match:

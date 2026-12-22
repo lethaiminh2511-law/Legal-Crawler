@@ -550,16 +550,14 @@ def crawl_bo_cong_thuong(
                     logging.info("No articles found on source=%s page_no=%s", listing_source.article_type, page_no)
                     break
 
-                should_stop = False
+                should_stop = all(is_older_than_window(a.published_at, days) for a in listing_articles)
 
                 for listing_article in listing_articles:
                     if len(results) >= max_articles:
                         break
 
                     if is_older_than_window(listing_article.published_at, days):
-                        logging.info("Stop at old article date: %s", listing_article.title)
-                        should_stop = True
-                        break
+                        continue
 
                     if listing_article.url in seen_links:
                         continue
@@ -619,16 +617,14 @@ def crawl_bo_cong_thuong(
                 logging.info("No draft articles found on page_no=%s", page_no)
                 break
 
-            should_stop = False
+            should_stop = all(is_older_than_window(a.published_at, days) for a in listing_articles)
 
             for listing_article in listing_articles:
                 if len(results) >= max_articles:
                     break
 
                 if is_older_than_window(listing_article.published_at, days):
-                    logging.info("Stop at old draft article date: %s", listing_article.title)
-                    should_stop = True
-                    break
+                    continue
 
                 if listing_article.url in seen_links:
                     continue
