@@ -44,12 +44,21 @@ def article(title=TITLE, summary="", category=CATEGORY):
 
 
 class AppraisalTest(unittest.TestCase):
-    def test_either_keyword_group_and_only_this_category(self):
-        self.assertTrue(moj.is_relevant_article(article()))
-        self.assertTrue(moj.is_relevant_article(article("Hồ sơ", "Nền tảng số")))
-        self.assertTrue(moj.is_relevant_article(article("Dự thảo")))
-        self.assertFalse(moj.is_relevant_article(article("Thông báo nghỉ họp")))
+    def test_neither_keyword_group_is_sufficient_on_its_own(self):
+        for title in (
+            "Nghị định", "Dự thảo Nghị định về thi đua, khen thưởng",
+            "Tài liệu thẩm định dự thảo Thông tư hướng dẫn Luật Hộ tịch",
+            "Nền tảng số", "Cạnh tranh", "Thông báo nghỉ họp", TITLE,
+        ):
+            with self.subTest(title=title):
+                self.assertFalse(moj.is_relevant_article(article(title)))
         self.assertFalse(moj.is_relevant_article(article(category=moj.DEFAULT_PREFIXES[1])))
+
+    def test_both_groups_can_match_in_the_title_or_across_fields(self):
+        self.assertTrue(moj.is_relevant_article(article("Nghị định hướng dẫn Luật Cạnh tranh")))
+        self.assertTrue(moj.is_relevant_article(article("Luật Cạnh tranh")))
+        self.assertTrue(moj.is_relevant_article(article("Dự thảo", "Nền tảng số")))
+        self.assertTrue(moj.is_relevant_article(article("Dữ liệu cá nhân", "Nghị định")))
 
     def test_first_description_and_direct_downloads(self):
         result = moj.article_to_json_dict(moj.parse_article_detail(DETAIL, article()))
@@ -69,7 +78,7 @@ class AppraisalTest(unittest.TestCase):
     def test_inline_tags_and_line_breaks_preserve_the_description(self):
         detail = """<div data-role="content">Hồ sơ <span>d</span><b>ự</b> thảo.<br>
                     Xem chi tiết tại File đính kèm./.</div>"""
-        result = moj.parse_article_detail(detail, article("Hồ sơ"))
+        result = moj.parse_article_detail(detail, article("Hồ sơ về thương mại điện tử"))
         self.assertEqual(result.summary_raw, "Hồ sơ dự thảo.")
         self.assertTrue(moj.is_relevant_article(result))
         self.assertNotIn("Tải xuống", sender.format_crawled_item(moj.article_to_json_dict(result)))
@@ -115,7 +124,7 @@ class AppraisalTest(unittest.TestCase):
 
     def test_one_old_pinned_post_does_not_hide_next_page(self):
         old = '<div><a href="/portal/tin-tuc/chi-tiet/old.html">Nghị quyết cũ</a><p>01/12/2026</p></div>'
-        new = f'<div><a href="{ARTICLE}">{TITLE}</a><p>21/12/2026</p></div>'
+        new = f'<div><a href="{ARTICLE}">Nghị định về cạnh tranh</a><p>21/12/2026</p></div>'
         later = new.replace("nghi-quyet.html", "another.html")
 
         def fetch(_session, url):
@@ -123,7 +132,7 @@ class AppraisalTest(unittest.TestCase):
                 return old + new
             if "pageNumber=2" in url:
                 return later
-            return DETAIL
+            return DETAIL.replace(TITLE, "Nghị định về cạnh tranh")
 
         with patch.object(moj, "fetch_html", side_effect=fetch), patch.object(moj.time, "sleep"), \
                 patch.object(moj, "get_start_date", return_value=datetime(2026, 12, 15).date()):
@@ -163,6 +172,8 @@ class DeliveryTest(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.history = Path(folder.name) / "state" / "alerts.sqlite3"
         self.item = moj.article_to_json_dict(moj.parse_article_detail(DETAIL, article()))
+        self.item["title"] = "Nghị định hướng dẫn Luật Cạnh tranh"
+        self.item["summary_raw"] = self.item["title"] + "."
         self.enterContext(patch.object(sender, "CHANNELS", {"main": "ONE", "test": "TWO"}))
         self.enterContext(patch.object(sender, "sleep"))
         self.attempts = []
@@ -177,6 +188,18 @@ class DeliveryTest(unittest.TestCase):
 
     def deliver(self, items, now=NOW):
         sender.send_crawled_info_to_whatsapp(items, history_path=self.history, now=now)
+
+    def test_sender_rechecks_legacy_feed_and_pending_retries(self):
+        self.post.side_effect = requests.Timeout()
+        self.deliver([self.item])
+        self.assertEqual(self.post.call_count, 2)
+        self.post.side_effect = self.post_message
+        old_rule = dict(self.item, title="Dự thảo Nghị định", summary_raw="Luật Hộ tịch")
+        topic_only = dict(self.item, url=ARTICLE + "-topic", title="Cạnh tranh", summary_raw="")
+        self.deliver([old_rule, topic_only])
+        self.assertEqual(self.attempts, [])
+        self.deliver([self.item])
+        self.assertEqual(len(self.attempts), 2)
 
     def test_no_backlog_and_no_repeat_across_runs_but_keep_late_arrivals(self):
         older = dict(self.item, published_at="2026-12-20 00:00", url=ARTICLE + "-old")
