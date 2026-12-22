@@ -434,7 +434,7 @@ def is_on_target_date(article: ParsedBvhttdlArticle, target_dates: list[str]) ->
 
 def is_relevant_article(
     article: ParsedBvhttdlArticle,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
 ) -> bool:
     searchable = " ".join(
@@ -447,11 +447,10 @@ def is_relevant_article(
             article.document_number,
         ]
     )
-    require_topic = require_topic_keyword
     return is_relevant_text(
         searchable,
         require_legal_keyword=require_legal_keyword,
-        require_topic_keyword=require_topic,
+        require_topic_keyword=require_topic_keyword,
     )
 
 
@@ -479,7 +478,7 @@ def crawl_bo_van_hoa_the_thao_du_lich(
     max_articles: int = 50,
     max_pages: int = 5,
     filter_relevant: bool = True,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
     now: Optional[datetime] = None,
 ) -> list[dict[str, Optional[str]]]:
@@ -617,7 +616,7 @@ def main() -> None:
         max_articles=args.max_articles,
         max_pages=args.max_pages,
         filter_relevant=True,
-        require_legal_keyword=True,
+        require_legal_keyword=False,
         require_topic_keyword=True,
     )
 

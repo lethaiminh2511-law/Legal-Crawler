@@ -146,16 +146,18 @@ those fields into the common model.
 
 ## Filtering Rules
 
-Default crawler behavior should be conservative and match the current tests:
+Use these defaults for every source and its CLI.
 
 - `filter_relevant=True`
-- `require_legal_keyword=True`
+- `require_legal_keyword=False`
 - `require_topic_keyword=True`
 
-A record is relevant only when combined searchable text contains at least one
-legal keyword and at least one topic keyword. Build that searchable text from
-the title, summary, document type, category/status metadata, and any useful
-detail-page content.
+A record needs at least one tracked topic. A topic alone qualifies, as does a
+topic with a legal term. A legal term alone never qualifies. Use the same
+searchable article fields for collection and delivery. Include the title,
+summary and any relevant document metadata in the JSON so the WhatsApp
+sender can also check older feeds. Keep source names and links out of the
+article text.
 
 Date filtering should accept unknown dates unless the source-specific behavior
 has a stronger reason to drop them. This avoids losing records from sources that
@@ -246,7 +248,7 @@ def extract_listing_articles(html: str, category_url: str) -> list[ParsedArticle
 
 def is_relevant_article(
     article: ParsedArticle,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
 ) -> bool:
     searchable = " ".join(
@@ -280,7 +282,7 @@ def crawl_example_source(
     max_articles: int = 50,
     max_pages_per_prefix: int = 5,
     filter_relevant: bool = True,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
 ) -> list[dict[str, Optional[str]]]:
     session = create_session(
@@ -386,7 +388,7 @@ def main() -> None:
         max_articles=args.max_articles,
         max_pages_per_prefix=args.max_pages_per_prefix,
         filter_relevant=True,
-        require_legal_keyword=True,
+        require_legal_keyword=False,
         require_topic_keyword=True,
     )
 
@@ -435,7 +437,7 @@ uv run pytest
 - The CLI includes `--days`, `--max-articles`, `--output`, and `--pretty`.
 - `--days 0` maps to no date filter.
 - The default output file is `<source_name>_articles.json`.
-- Normal CLI execution keeps both legal and topic keyword filters enabled.
+- Normal CLI execution requires a topic and accepts articles without legal terms.
 - Results include the core JSON fields.
 - URLs are deduped.
 - Per-record failures are logged without stopping the whole crawler.

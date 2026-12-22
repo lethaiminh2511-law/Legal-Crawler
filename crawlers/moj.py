@@ -414,10 +414,10 @@ def matches_appraisal_keywords(
     title: str,
     summary_raw: str,
     *,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
 ) -> bool:
-    """Require both a legal term and a tracked topic in the article itself."""
+    """Look for a topic in the heading or description, including on retries."""
     text = unicodedata.normalize("NFC", f"{title or ''} {summary_raw or ''}")
     return is_relevant_text(
         text,
@@ -430,7 +430,7 @@ def matches_appraisal_keywords(
 
 def is_relevant_article(
     article: ParsedArticle,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
 ) -> bool:
     if is_appraisal_category(article.category_url):
@@ -442,16 +442,13 @@ def is_relevant_article(
         )
 
     searchable_text = " ".join([article.title, article.summary_raw])
-    legal_hits = keyword_hits(searchable_text, LEGAL_KEYWORDS)
-    topic_hits = keyword_hits(searchable_text, TOPIC_KEYWORDS)
-
-    if require_legal_keyword and not legal_hits:
-        return False
-
-    if require_topic_keyword and not topic_hits:
-        return False
-
-    return True
+    return is_relevant_text(
+        searchable_text,
+        legal_keywords=LEGAL_KEYWORDS,
+        topic_keywords=TOPIC_KEYWORDS,
+        require_legal_keyword=require_legal_keyword,
+        require_topic_keyword=require_topic_keyword,
+    )
 
 
 def get_start_date(
@@ -560,7 +557,7 @@ def crawl_moj(
     max_articles: int = 50,
     max_pages_per_prefix: int = 5,
     filter_relevant: bool = True,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
     fetch_details: bool = True,
 ) -> list[dict]:
@@ -746,7 +743,7 @@ def main() -> None:
         max_articles=args.max_articles,
         max_pages_per_prefix=args.max_pages_per_prefix,
         filter_relevant=True,
-        require_legal_keyword=True,
+        require_legal_keyword=False,
         require_topic_keyword=True,
         fetch_details=not args.no_detail,
     )

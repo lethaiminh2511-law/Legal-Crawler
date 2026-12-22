@@ -351,7 +351,7 @@ def document_to_json_dict(document: ParsedDocument) -> dict[str, object]:
 
 def is_relevant_document(
     document: ParsedDocument,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
 ) -> bool:
     searchable_text = " ".join(
@@ -378,7 +378,7 @@ def crawl_vbcp(
     max_pages: int = 1,
     fetch_details: bool = False,
     filter_relevant: bool = True,
-    require_legal_keyword: bool = True,
+    require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
 ) -> list[dict[str, object]]:
     """
@@ -527,7 +527,7 @@ def main() -> None:
         max_pages=args.max_pages,
         fetch_details=args.fetch_details,
         filter_relevant=True,
-        require_legal_keyword=True,
+        require_legal_keyword=False,
         require_topic_keyword=True,
     )
 

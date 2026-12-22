@@ -44,15 +44,19 @@ def article(title=TITLE, summary="", category=CATEGORY):
 
 
 class AppraisalTest(unittest.TestCase):
-    def test_neither_keyword_group_is_sufficient_on_its_own(self):
+    def test_topic_is_required_even_on_appraisal_pages(self):
         for title in (
             "Nghị định", "Dự thảo Nghị định về thi đua, khen thưởng",
             "Tài liệu thẩm định dự thảo Thông tư hướng dẫn Luật Hộ tịch",
-            "Nền tảng số", "Cạnh tranh", "Thông báo nghỉ họp", TITLE,
+            "Thông báo nghỉ họp", TITLE,
         ):
             with self.subTest(title=title):
                 self.assertFalse(moj.is_relevant_article(article(title)))
         self.assertFalse(moj.is_relevant_article(article(category=moj.DEFAULT_PREFIXES[1])))
+
+    def test_topic_alone_in_heading_or_description_is_sufficient(self):
+        self.assertTrue(moj.is_relevant_article(article("Cạnh tranh")))
+        self.assertTrue(moj.is_relevant_article(article("Tin mới", "Nền tảng số")))
 
     def test_both_groups_can_match_in_the_title_or_across_fields(self):
         self.assertTrue(moj.is_relevant_article(article("Nghị định hướng dẫn Luật Cạnh tranh")))
@@ -145,15 +149,19 @@ class AppraisalTest(unittest.TestCase):
         stale = dict(item, published_at="2026-12-14 00:00")
         self.assertEqual(sender.filter_items_by_window([item, other, stale], "auto", NOW), [item])
 
-    def test_schedule_refreshes_appraisals_before_whatsapp(self):
+    def test_schedule_refreshes_all_sources_and_one_dedicated_appraisal_feed_before_whatsapp(self):
         with patch.object(main.subprocess, "run") as run:
             main.main()
         calls = [call.args[0] for call in run.call_args_list]
-        self.assertEqual(len(calls), 2)
-        self.assertIn("crawlers.moj", calls[0])
-        self.assertIn(CATEGORY, calls[0])
-        self.assertEqual(calls[0][calls[0].index("--days") + 1], "7")
-        self.assertIn("whatsapp_sender.py", calls[1])
+        regular = [f"crawlers.{p.stem}" for p in Path("crawlers").glob("*.py") if p.stem != "__init__"]
+        self.assertCountEqual([cmd[2] for cmd in calls[:-1]], regular + ["crawlers.moj"])
+        normal, appraisal = [cmd for cmd in calls[:-1] if cmd[2] == "crawlers.moj"]
+        self.assertEqual(normal[normal.index("--prefixes") + 1].split(","),
+                         [prefix for prefix in moj.DEFAULT_PREFIXES if prefix != CATEGORY])
+        self.assertEqual(appraisal[appraisal.index("--prefixes") + 1], CATEGORY)
+        self.assertEqual(appraisal[appraisal.index("--days") + 1], "7")
+        self.assertEqual(appraisal[appraisal.index("--output") + 1], moj.APPRAISAL_OUTPUT)
+        self.assertIn("whatsapp_sender.py", calls[-1])
 
     def test_fresh_appraisals_replace_only_legacy_appraisal_rows(self):
         old = moj.article_to_json_dict(article())
@@ -197,9 +205,26 @@ class DeliveryTest(unittest.TestCase):
         old_rule = dict(self.item, title="Dự thảo Nghị định", summary_raw="Luật Hộ tịch")
         topic_only = dict(self.item, url=ARTICLE + "-topic", title="Cạnh tranh", summary_raw="")
         self.deliver([old_rule, topic_only])
-        self.assertEqual(self.attempts, [])
-        self.deliver([self.item])
         self.assertEqual(len(self.attempts), 2)
+        self.assertTrue(all(topic_only["url"] in message for _, message in self.attempts))
+        self.deliver([self.item, topic_only])
+        self.assertEqual(len(self.attempts), 4)
+        self.assertTrue(all(self.item["title"] in message for _, message in self.attempts[2:]))
+
+    def test_other_feeds_recheck_topic_before_whatsapp(self):
+        self.deliver([
+            {"title": "Đầu tư cho R&D"},
+            {"title": "Nghị định về cạnh tranh"},
+            {"title": "Tin mới", "summary_raw": "Công nghiệp bán dẫn"},
+            {"title": "Dự thảo Nghị định", "source": "Cục Sở hữu trí tuệ"},
+            {"title": "Lịch công tác"},
+        ])
+        for channel in ("ONE", "TWO"):
+            sent = [message for dest, message in self.attempts if dest == channel]
+            self.assertEqual(len(sent), 3)
+            self.assertIn("Đầu tư cho R&D", sent[0])
+            self.assertIn("Nghị định về cạnh tranh", sent[1])
+            self.assertIn("Công nghiệp bán dẫn", sent[2])
 
     def test_no_backlog_and_no_repeat_across_runs_but_keep_late_arrivals(self):
         older = dict(self.item, published_at="2026-12-20 00:00", url=ARTICLE + "-old")
@@ -229,7 +254,7 @@ class DeliveryTest(unittest.TestCase):
             return response
 
         self.post.side_effect = fail_once
-        self.deliver([{"title": "Tin từ nguồn khác"}])
+        self.deliver([{"title": "Tin từ nguồn khác về R&D"}])
         self.assertEqual([dest for dest, _ in self.attempts], ["ONE", "TWO"])
 
     def test_failed_channel_retries_after_restart_without_resending_successful_one(self):
