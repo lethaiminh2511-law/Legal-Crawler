@@ -24,6 +24,7 @@ CHANNELS = {
     "test": "120363428624809722@newsletter"
 }
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
+APPRAISAL_HISTORY = Path(".state/moj_alerts.sqlite3")
 IDLE_BETWEEN_MESSAGES = 1
 
 WINDOWS = {
@@ -229,7 +230,7 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime) 
     today = now.astimezone(VN_TZ).date()
     by_url = {canonicalize_url(item["url"]): item for item in items if item.get("url")}
     history_path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(history_path)) as db:
+    with closing(sqlite3.connect(history_path, timeout=60)) as db:
         db.execute("CREATE TABLE IF NOT EXISTS channels (channel TEXT PRIMARY KEY)")
         db.execute("""
             CREATE TABLE IF NOT EXISTS alerts (
@@ -255,16 +256,24 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime) 
             for (url,) in pending:
                 if url not in by_url:
                     continue
-                if not try_send(format_crawled_item(by_url[url]), channel_type, channel_id):
-                    logging.warning("Retry MOJ alert on next scan: %s", url)
-                    continue
+                # The digest and the five-minute poll may run together. Recheck
+                # under a write lock, released on success, failure or process exit.
                 with db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if not db.execute(
+                        "SELECT 1 FROM alerts WHERE channel = ? AND url = ? AND status = 'pending'",
+                        (channel_id, url),
+                    ).fetchone():
+                        continue
+                    if not try_send(format_crawled_item(by_url[url]), channel_type, channel_id):
+                        logging.warning("Retry MOJ alert on next scan: %s", url)
+                        continue
                     db.execute("UPDATE alerts SET status = 'sent' WHERE channel = ? AND url = ?", (channel_id, url))
                 sleep(IDLE_BETWEEN_MESSAGES)
 
 
 def send_crawled_info_to_whatsapp(
-    items: List[Dict], *, history_path: Path = Path(".state/moj_alerts.sqlite3"), now: Optional[datetime] = None
+    items: List[Dict], *, history_path: Path = APPRAISAL_HISTORY, now: Optional[datetime] = None
 ) -> None:
     appraisals = [item for item in items if is_appraisal(item)]
     if appraisals or Path(APPRAISAL_OUTPUT).is_file():
