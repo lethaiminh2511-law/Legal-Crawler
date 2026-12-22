@@ -1,1 +1,1 @@
-55 9,14,16,21 * * * cd /workspace/Legal-Crawler && /usr/bin/flock -n /tmp/legal-crawler.lock /workspace/Legal-Crawler/.venv/bin/python main.py >> logs/cro>
+55 9,14,16,21 * * * cd /workspace/Legal-Crawler && mkdir -p logs && /usr/bin/flock -n /tmp/legal-crawler.lock /workspace/Legal-Crawler/.venv/bin/python main.py >> logs/cron.log 2>&1

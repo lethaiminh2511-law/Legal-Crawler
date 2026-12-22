@@ -5,7 +5,8 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
+import unicodedata
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional
 from urllib.parse import urlencode, urljoin, urlparse, urlunparse
@@ -20,15 +21,18 @@ VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
 SOURCE_NAME = "Cổng thông tin điện tử Bộ Tư pháp"
 BASE_SITE_URL = "https://moj.gov.vn/"
+APPRAISAL_URL = "https://moj.gov.vn/portal/tin-tuc/chuyen-muc/tai-lieu-tham-dinh.html"
+APPRAISAL_DAYS = 7
+APPRAISAL_OUTPUT = "moj_appraisals.json"
 
 DEFAULT_PREFIXES = [
     "https://moj.gov.vn/portal/tin-tuc/chuyen-muc/chi-dao-dieu-hanh-cua-lanh-dao-bo.html",
     "https://moj.gov.vn/portal/tin-tuc/chuyen-muc/van-ban-chinh-sach-moi.html",
-    "https://moj.gov.vn/portal/tin-tuc/chuyen-muc/tai-lieu-tham-dinh.html",
+    APPRAISAL_URL,
 ]
 
 LOAD_NEWS_PREFIXES = {
-    "https://moj.gov.vn/portal/tin-tuc/chuyen-muc/tai-lieu-tham-dinh.html": {
+    APPRAISAL_URL: {
         "chuyentrang": "portal",
         "categoryId": "tai-lieu-tham-dinh",
         "pageSize": "10",
@@ -64,6 +68,7 @@ class ParsedArticle:
     published_at: Optional[str]
     summary_raw: str
     category_url: str
+    download_urls: list[str] = field(default_factory=list)
 
 
 def clean_text(text: Optional[object]) -> str:
@@ -81,6 +86,10 @@ def normalize_for_search(text: str) -> str:
 def canonicalize_url(url: str) -> str:
     parsed = urlparse(url)
     return urlunparse(parsed._replace(query="", fragment=""))
+
+
+def is_appraisal_category(url: Optional[str]) -> bool:
+    return bool(url) and canonicalize_url(url) == APPRAISAL_URL
 
 
 def fetch_html(session: requests.Session, url: str) -> str:
@@ -197,6 +206,21 @@ def extract_listing_date(node: Tag) -> Optional[str]:
     return format_datetime(" ".join(part for part in match.groups() if part))
 
 
+def appraisal_listing_date(link: Tag) -> tuple[Tag, Optional[str]]:
+    # Document dates in the headline can precede the posting date by years.
+    for card in link.find_parents(["article", "div", "li"], limit=4):
+        # A thumbnail and its headline can link to the same article.
+        if any(a["href"] != link["href"] for a in card.select("a[href*='/chi-tiet/']")):
+            break
+        for node in card.select(".text-muted, time, p, span"):
+            if node.find("a") or node.find_parent("a"):
+                continue
+            text = clean_text(node.get_text(" "))
+            if DATE_PATTERN.fullmatch(text):
+                return card, format_datetime(text)
+    return link, None
+
+
 def extract_listing_summary(node: Tag, title: str) -> str:
     for selector in ["p", ".summary", ".sapo", ".description", ".desc"]:
         summary_node = node.select_one(selector)
@@ -223,8 +247,11 @@ def extract_listing_articles(html: str, category_url: str) -> list[ParsedArticle
         if not title:
             continue
 
-        container = find_article_container(link)
-        published_at = extract_listing_date(container)
+        if is_appraisal_category(category_url):
+            container, published_at = appraisal_listing_date(link)
+        else:
+            container = find_article_container(link)
+            published_at = extract_listing_date(container)
         if not published_at:
             continue
 
@@ -324,8 +351,58 @@ def extract_summary(soup: BeautifulSoup) -> str:
     return ""
 
 
+def appraisal_description(soup: BeautifulSoup) -> str:
+    # Separate visible lines, preserving words split across inline spans.
+    for selector in ("#noi-dung-chi-tiet-tin, [data-role='content']", "[data-role='sapo']"):
+        body = soup.select_one(selector)
+        if not body:
+            continue
+        for block in body.select("p, div, li, br"):
+            block.insert_before("\n")
+            block.insert_after("\n")
+        for raw in body.get_text().splitlines():
+            line = clean_text(raw)
+            if line.lower() in {"hồ sơ thẩm định:", "tài liệu thẩm định:"}:
+                continue
+            if line and not line.lower().startswith(("xem chi tiết", "file đính kèm")):
+                return line
+    return ""
+
+
+def appraisal_downloads(soup: BeautifulSoup, article_url: str) -> list[str]:
+    urls = []
+    for link in soup.select(".file-dinhkem a[href], [data-role='content'] a[download][href]"):
+        href = link["href"].strip()
+        if not href or href.startswith("#"):
+            continue
+        # Preserve any query parameters needed by the download server.
+        url = urljoin(article_url, href)
+        parsed = urlparse(url)
+        host = parsed.hostname or ""
+        if parsed.scheme not in {"https", "http"} or parsed.username is not None:
+            continue
+        if (host == "moj.gov.vn" or host.endswith(".moj.gov.vn")) and url not in urls:
+            urls.append(url)
+    return urls
+
+
 def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
     soup = BeautifulSoup(html, "html.parser")
+
+    if is_appraisal_category(fallback.category_url):
+        if not soup.select_one("h1, #noi-dung-chi-tiet-tin, [data-role='content'], .file-dinhkem"):
+            raise ValueError("Missing MOJ appraisal detail")
+        posted = soup.select_one(".otime")
+        title = extract_title(soup) or fallback.title
+        return ParsedArticle(
+            title=title,
+            url=fallback.url,
+            source=SOURCE_NAME,
+            published_at=(format_datetime(posted.get_text(" ")) if posted else None) or fallback.published_at,
+            summary_raw=appraisal_description(soup) or fallback.summary_raw or title,
+            category_url=fallback.category_url,
+            download_urls=appraisal_downloads(soup, fallback.url),
+        )
 
     return ParsedArticle(
         title=extract_title(soup) or fallback.title,
@@ -355,9 +432,15 @@ def is_relevant_article(
     require_topic_keyword: bool = True,
 ) -> bool:
     searchable_text = " ".join([article.title, article.summary_raw])
+    appraisal = is_appraisal_category(article.category_url)
+    if appraisal:
+        searchable_text = unicodedata.normalize("NFC", searchable_text)
 
     legal_hits = keyword_hits(searchable_text, LEGAL_KEYWORDS)
     topic_hits = keyword_hits(searchable_text, TOPIC_KEYWORDS)
+
+    if appraisal and require_legal_keyword and require_topic_keyword:
+        return bool(legal_hits or topic_hits)
 
     if require_legal_keyword and not legal_hits:
         return False
@@ -464,6 +547,7 @@ def article_to_json_dict(article: ParsedArticle) -> dict:
         "published_at": article.published_at,
         "summary_raw": article.summary_raw,
         "category_url": article.category_url,
+        **({"download_urls": article.download_urls} if article.download_urls else {}),
     }
 
 
@@ -498,9 +582,11 @@ def crawl_moj(
 
     results: list[dict] = []
     seen_links: set[str] = set()
+    dedicated_appraisals = prefixes == [APPRAISAL_URL]
 
     for prefix in prefixes or DEFAULT_PREFIXES:
         logging.info("Start prefix=%s", prefix)
+        appraisal = is_appraisal_category(prefix)
         listing_url: Optional[str] = prefix
 
         for page_no in range(1, max_pages_per_prefix + 1):
@@ -514,6 +600,8 @@ def crawl_moj(
                 listing_articles = extract_listing_articles(html, category_url=prefix)
 
                 if not listing_articles:
+                    if dedicated_appraisals and page_no == 1:
+                        raise ValueError("No MOJ appraisal cards found on the first page")
                     logging.info("No articles found for prefix=%s page_no=%s", prefix, page_no)
                     break
 
@@ -527,6 +615,9 @@ def crawl_moj(
                         continue
                     seen_links.add(listing_article.url)
 
+                    if appraisal and is_older_than_window(listing_article.published_at, days):
+                        continue
+
                     article = listing_article
 
                     if fetch_details:
@@ -536,6 +627,9 @@ def crawl_moj(
                             time.sleep(POLITE_DELAY_SECONDS)
                         except Exception as exc:
                             logging.warning("Failed to fetch detail %s: %s", listing_article.url, exc)
+                            if appraisal:
+                                # Retry next run instead of recording an alert without its files.
+                                continue
 
                     page_articles.append(article)
 
@@ -557,7 +651,11 @@ def crawl_moj(
 
                     results.append(article_to_json_dict(article))
 
-                if should_stop_after_page(page_articles, days):
+                if appraisal:
+                    # Pinned posts can be older than the posts on the following page.
+                    if all(is_older_than_window(a.published_at, days) for a in listing_articles):
+                        break
+                elif should_stop_after_page(page_articles, days):
                     oldest_date = get_oldest_article_date(page_articles)
                     logging.info(
                         "Skip next page because page_no=%s oldest date is %s",
@@ -574,6 +672,9 @@ def crawl_moj(
 
             except Exception as exc:
                 logging.warning("Failed prefix=%s page_no=%s: %s", prefix, page_no, exc)
+                if dedicated_appraisals and page_no == 1:
+                    # Let the scheduled refresh fail without overwriting the last usable feed.
+                    raise
                 break
 
     logging.info("Finished. Parsed %d relevant articles.", len(results))

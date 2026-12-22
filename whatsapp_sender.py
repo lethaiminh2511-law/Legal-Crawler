@@ -2,6 +2,9 @@ import os
 import json
 import requests
 import argparse
+import logging
+import sqlite3
+from contextlib import closing
 from datetime import datetime, time, timedelta
 from time import sleep
 from pathlib import Path
@@ -9,6 +12,9 @@ from typing import List, Dict, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
+
+from crawlers.moj import APPRAISAL_DAYS, APPRAISAL_OUTPUT, canonicalize_url, is_appraisal_category
+
 load_dotenv()
 
 SESSION_NAME = os.getenv("SESSION_NAME", "default")
@@ -41,8 +47,39 @@ def send_whatsapp_text(message: str, channel_id: str) -> dict:
         "text": message
     }
 
-    response = requests.post(url, json=data, headers=headers)
-    print(response.json())
+    response = requests.post(url, json=data, headers=headers, timeout=30)
+    response.raise_for_status()
+    result = response.json()
+    if not isinstance(result, dict) or not result or result.get("error") or result.get("success") is False:
+        raise ValueError("WhatsApp did not confirm the message")
+    return result
+
+
+def is_appraisal(item: Dict) -> bool:
+    return is_appraisal_category(item.get("category_url"))
+
+
+def try_send(message: str, channel_type: str, channel_id: str) -> bool:
+    try:
+        send_whatsapp_text(message, channel_id)
+        return True
+    except (requests.RequestException, ValueError) as exc:
+        logging.warning("WhatsApp send failed for %s (%s)", channel_type, type(exc).__name__)
+        return False
+
+
+def load_crawled_items(folder: Path = Path(".")) -> List[Dict]:
+    dedicated_feed = folder / APPRAISAL_OUTPUT
+    has_feed = dedicated_feed.is_file()
+    items = []
+    for file in sorted(folder.glob("*.json")):
+        with file.open(encoding="utf-8") as f:
+            rows = json.load(f)
+        if has_feed and file != dedicated_feed:
+            # An older moj_articles.json can contain the same URLs without attachments.
+            rows = [row for row in rows if not is_appraisal(row)]
+        items.extend(rows)
+    return items
 
 
 def parse_published_at(raw: str) -> Optional[datetime]:
@@ -127,11 +164,17 @@ def filter_items_by_window(items: List[Dict], window: str, now: Optional[datetim
     resolved_window = resolve_window(window, now)
     start_at, end_at = get_article_window(resolved_window, now)
 
-    return [
-        item
-        for item in items
-        if is_in_window(parse_published_at(item.get("published_at", "")), start_at, end_at)
-    ]
+    selected = []
+    first_day = now.date() - timedelta(days=APPRAISAL_DAYS - 1)
+    for item in items:
+        posted = parse_published_at(item.get("published_at", ""))
+        if is_appraisal(item):
+            # MOJ gives a calendar date only. Midnight is not a posting time.
+            if posted and first_day <= posted.date() <= now.date():
+                selected.append(item)
+        elif is_in_window(posted, start_at, end_at):
+            selected.append(item)
+    return selected
 
 
 def format_crawled_item(item: Dict) -> str:
@@ -143,6 +186,22 @@ def format_crawled_item(item: Dict) -> str:
     published_at = (item.get("published_at", "") or "").strip()
     summary = (item.get("summary_raw", "") or "").strip()
     url = (item.get("url", "") or "").strip()
+
+    if is_appraisal(item):
+        posted = parse_published_at(published_at)
+        date_label = posted.strftime("%d/%m/%Y") if posted else published_at
+        description = summary or title
+        heading = "Tài liệu thẩm định" if title.rstrip(".") == description.rstrip(".") else title
+        sections = [
+            f"📰 *{heading}*",
+            f"🏛️ {source}\n📅 {date_label}",
+            description,
+        ]
+        downloads = item.get("download_urls")
+        if downloads:
+            sections.append("📎 *Tải xuống*\n" + "\n".join(downloads))
+        sections.append(f"🔗 *Chi tiết*\n{url}")
+        return "\n\n".join(sections)
 
     return (
         f"📰 *{title}*\n\n"
@@ -164,16 +223,61 @@ def format_crawled_items(items: List[Dict]) -> List[str]:
     return [format_crawled_item(item) for item in items]
 
 
-def send_crawled_info_to_whatsapp(items: List[Dict]) -> None:
-    messages = format_crawled_items(items)
+def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime) -> None:
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=VN_TZ)
+    today = now.astimezone(VN_TZ).date()
+    by_url = {canonicalize_url(item["url"]): item for item in items if item.get("url")}
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(history_path)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS channels (channel TEXT PRIMARY KEY)")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS alerts (
+                channel TEXT NOT NULL, url TEXT NOT NULL, status TEXT NOT NULL,
+                PRIMARY KEY (channel, url)
+            )
+        """)
+        for channel_type, channel_id in CHANNELS.items():
+            # Save the first scan before any network calls. A failed delivery
+            # must still be pending if the next run is tomorrow.
+            with db:
+                first_scan = db.execute(
+                    "INSERT OR IGNORE INTO channels VALUES (?)", (channel_id,)
+                ).rowcount == 1
+                for url, item in by_url.items():
+                    posted = parse_published_at(item.get("published_at", ""))
+                    status = "baseline" if first_scan and posted and posted.date() < today else "pending"
+                    db.execute("INSERT OR IGNORE INTO alerts VALUES (?, ?, ?)", (channel_id, url, status))
+
+            pending = db.execute(
+                "SELECT url FROM alerts WHERE channel = ? AND status = 'pending'", (channel_id,)
+            ).fetchall()
+            for (url,) in pending:
+                if url not in by_url:
+                    continue
+                if not try_send(format_crawled_item(by_url[url]), channel_type, channel_id):
+                    logging.warning("Retry MOJ alert on next scan: %s", url)
+                    continue
+                with db:
+                    db.execute("UPDATE alerts SET status = 'sent' WHERE channel = ? AND url = ?", (channel_id, url))
+                sleep(IDLE_BETWEEN_MESSAGES)
+
+
+def send_crawled_info_to_whatsapp(
+    items: List[Dict], *, history_path: Path = Path(".state/moj_alerts.sqlite3"), now: Optional[datetime] = None
+) -> None:
+    appraisals = [item for item in items if is_appraisal(item)]
+    if appraisals or Path(APPRAISAL_OUTPUT).is_file():
+        send_appraisal_alerts(appraisals, history_path, now or datetime.now(VN_TZ))
+    messages = format_crawled_items([item for item in items if not is_appraisal(item)])
 
     for channel_type, channel_id in CHANNELS.items():
         if messages:
             for message in messages:
-                send_whatsapp_text(message, channel_id)
+                try_send(message, channel_type, channel_id)
                 sleep(IDLE_BETWEEN_MESSAGES)
-        elif channel_type != "main":
-            send_whatsapp_text("Không có thông tin mới được crawl.", channel_id)
+        elif not items and channel_type != "main":
+            try_send("Không có thông tin mới được crawl.", channel_type, channel_id)
 
 
 if __name__ == "__main__":
@@ -195,22 +299,9 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    crawled_items = []
-    crawler_path = Path(".")
-    for file in crawler_path.iterdir():
-
-        if file.suffix != ".json":
-            continue
-
-        with open(file, encoding="utf-8") as f:
-            crawled_data = json.load(f)
-
-        crawled_items.extend(crawled_data)
-
+    crawled_items = load_crawled_items()
     selected_window = resolve_window(args.window)
     crawled_items = filter_items_by_window(crawled_items, selected_window)
     print(f"Selected {len(crawled_items)} item(s) for {selected_window} WhatsApp window.")
 
-    result = send_crawled_info_to_whatsapp(crawled_items)
-    if result:
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+    send_crawled_info_to_whatsapp(crawled_items)
