@@ -19,33 +19,20 @@ import whatsapp_sender as sender
 from crawlers import bocongan as ca, bocongthuong as ct, bokhcn as mst, bvhttdl as vh
 from crawlers import duthaoonline as assembly, moj, ubndhn as hn, vbcp, vibonline
 from crawlers.common.dates import VN_TZ, format_datetime
+from crawlers.common.document_download import attachment_links
+from crawlers.common.document_queue import enqueue_documents
+from crawlers.common.priority import PRIORITY
 from crawlers.common.http import fetch_html
 from crawlers.common.text import clean_text
 from crawlers.common.tracking import document_key, is_calendar_item
 
-# Use the actual public listings. In particular the two Government grids overlap
-# but each contains documents absent from the other.
-PRIORITY = {
-    "ca-drafts": "https://bocongan.gov.vn/chinh-sach-phap-luat/lay-y-kien-du-thao",
-    "ct-laws": "https://moit.gov.vn/van-ban-phap-luat",
-    "ct-drafts": ct.DRAFT_LISTING_URL,
-    "moj-appraisals": moj.APPRAISAL_URL,
-    "vh-drafts": "https://bvhttdl.gov.vn/van-ban-du-thao",
-    "vh-laws": "https://bvhttdl.gov.vn/van-ban-quan-ly",
-    "mst-laws": "https://mst.gov.vn/van-ban-phap-luat.htm",
-    "mst-drafts": "https://mst.gov.vn/van-ban-phap-luat/y-kien-nguoi-dan.htm",
-    "mst-orders": "https://mst.gov.vn/van-ban-phap-luat/chi-dao-dieu-hanh.htm",
-    "cp": vbcp.BASE_SITE_URL,
-    "cp-class1": "https://vanban.chinhphu.vn/he-thong-van-ban?classid=1&mode=1",
-    "vib": vibonline.DRAFT_INDEX,
-}
 PAGES = {
     **PRIORITY,
     "moj-orders": moj.DEFAULT_PREFIXES[0], "moj-news": moj.DEFAULT_PREFIXES[1],
     "hn-laws": hn.DEFAULT_CATEGORY_URLS[1], "hn-orders": hn.DEFAULT_CATEGORY_URLS[2],
 }
 STATE = sender.APPRAISAL_HISTORY.parent
-FILE_TYPES = re.compile(r"\.(?:docx?|xlsx?|pdf|rar|zip|7z)$", re.I)
+FILE_TYPES = re.compile(r"\.(?:docx?|docm|xlsx?|pdf|rar|zip|7z)$", re.I)
 
 
 def mst_list(html: str) -> list[dict]:
@@ -182,6 +169,12 @@ def enrich_row(name: str, session: requests.Session, row: dict) -> dict:
             fields["summary_raw"] = row["title"]
     elif name.startswith("ct-"):
         fields = ct.article_to_json_dict(ct.parse_article_detail(html, ct.ParsedArticle(**row)))
+    elif name == "vib":
+        fields = vibonline.article_to_json_dict(vibonline.parse_article_detail(html, vibonline.ParsedArticle(**row)))
+        fields["published_at"] = row["published_at"]
+        fields["download_urls"] = attachment_links(name, html, url)
+        if fields.get("attachment_count") and not fields["download_urls"]:
+            raise ValueError("VIB detail shows files but contains no readable download links")
     elif name.startswith("moj-"):
         fields = moj.article_to_json_dict(moj.parse_article_detail(html, moj.ParsedArticle(**row)))
     else:
@@ -208,7 +201,7 @@ def process(name, rows, state_dir, now, enrich=None, *, anchor=None):
     stamp = int(now.timestamp())
     current = {k: v for k, v in previous.items() if stamp - v["seen"] < 30 * 86400}
     matches = []
-    candidates = {document_key(r): r for r in rows if is_calendar_item(r)}
+    candidates = {document_key(r): r for r in rows if is_calendar_item(r) or name == "vib"}
     for key, old in current.items():
         if old.get("retry"):
             candidates.setdefault(key, old["listing"])
@@ -224,7 +217,10 @@ def process(name, rows, state_dir, now, enrich=None, *, anchor=None):
             continue
         article = row
         if enrich:
-            if old.get("listing") == row and old.get("detail") and stamp - old["checked"] < 43200:
+            # Check back sooner if a ministry published the card before its files.
+            waiting = name in PRIORITY and not old.get("detail", {}).get("download_urls")
+            ttl = 900 if waiting else 43200
+            if old.get("listing") == row and old.get("detail") and stamp - old["checked"] < ttl:
                 article = old["detail"]
                 entry.update(detail=article, checked=old["checked"])
             else:
@@ -237,7 +233,12 @@ def process(name, rows, state_dir, now, enrich=None, *, anchor=None):
                     logging.warning("%s detail will retry: %s (%s)", name, row["url"], type(exc).__name__)
                 time.sleep(0.4)
         if sender.matches_feed_topic(article):
-            matches.append(article)
+            # Timed VIB posts keep their normal digest. File-only discoveries
+            # go to the shared delivery history when extraction finishes.
+            if is_calendar_item(article):
+                matches.append(article)
+        elif name in PRIORITY:
+            enqueue_documents(name, article, state_dir, now)
     sender.send_calendar_alerts(matches, state_dir, now, discovered=True)
     temp = path.with_suffix(".tmp")
     data = {"updated": stamp, "records": current, "anchor": anchor}
@@ -249,7 +250,7 @@ def process(name, rows, state_dir, now, enrich=None, *, anchor=None):
 
 def catch_up(name, rows, state_dir, now, enrich, fetch_next):
     """Follow a full page turnover back to the previous head, even after a failed attempt."""
-    first = [document_key(r) for r in rows if is_calendar_item(r)]
+    first = [document_key(r) for r in rows if is_calendar_item(r) or name == "vib"]
     path = state_dir / "date_lists" / f"{name}.json"
     saved = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
     previous = set(saved.get("anchor") or saved.get("records", {}))
@@ -303,7 +304,7 @@ def poll_page(name, state_dir, now, check=False):
                          sum(bool(r.get("published_at")) for r in rows), sum(map(sender.matches_feed_topic, rows)))
             return
         enrich = None
-        if name.startswith(("mst-", "ct-", "vh-", "moj-")):
+        if name == "vib" or name.startswith(("mst-", "ct-", "vh-", "moj-")):
             def enrich(row):
                 return enrich_row(name, session, row)
         catch_up(name, rows, state_dir, now, enrich, lambda p: get_listing(name, session, p, paging))

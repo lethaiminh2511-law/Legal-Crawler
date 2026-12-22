@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 
 from crawlers.common.keywords import is_relevant_text
+from crawlers.common.priority import file_topics, is_vib_draft
 from crawlers.common.tracking import document_key, is_calendar_item
 from crawlers.moj import (
     APPRAISAL_DAYS, APPRAISAL_OUTPUT, canonicalize_url, is_appraisal_category,
@@ -193,9 +194,11 @@ def format_crawled_item(item: Dict) -> str:
     summary = (item.get("summary_raw", "") or "").strip()
     url = (item.get("url", "") or "").strip()
 
-    if is_appraisal(item) or is_calendar_item(item):
+    topics = file_topics(item)
+    if is_appraisal(item) or is_calendar_item(item) or topics:
         posted = parse_published_at(published_at)
-        date_label = posted.strftime("%d/%m/%Y") if posted else published_at
+        fmt = "%d/%m/%Y" if is_appraisal(item) or is_calendar_item(item) else "%d/%m/%Y %H:%M"
+        date_label = posted.strftime(fmt) if posted else published_at
         description = summary or title
         same = title.rstrip(".") == description.rstrip(".")
         heading = "Tài liệu thẩm định" if is_appraisal(item) and same else title
@@ -205,7 +208,17 @@ def format_crawled_item(item: Dict) -> str:
         ]
         if heading.rstrip(".") != description.rstrip("."):
             sections.append(description)
+        if topics:
+            evidence = item["attachment_match"]
+            member = evidence["file"].rsplit(" / ", 1)[-1]
+            filename = " ".join(member.split()).replace("*", "").replace("`", "")[-140:]
+            label = ", ".join(topics[:6])
+            if len(topics) > 6:
+                label += f" (+{len(topics)-6})"
+            sections.append(f"🔎 *Khớp trong tệp*\n{filename}\n{label}")
         downloads = item.get("download_urls") or item.get("attachment_urls")
+        if topics:
+            downloads = [evidence["url"], *(downloads or [])]
         if downloads:
             links = [link for link in dict.fromkeys(downloads) if link not in description]
             if links:
@@ -233,6 +246,10 @@ def format_crawled_items(items: List[Dict]) -> List[str]:
     return [format_crawled_item(item) for item in items]
 
 
+def matches_appraisal(item):
+    return matches_appraisal_keywords(item.get("title", ""), item.get("summary_raw", "")) or bool(file_topics(item))
+
+
 def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, *, retry_missing=False) -> None:
     if now.tzinfo is None:
         now = now.replace(tzinfo=VN_TZ)
@@ -241,7 +258,7 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, 
     by_url = {
         canonicalize_url(item["url"]): item
         for item in items
-        if item.get("url") and matches_appraisal_keywords(item.get("title", ""), item.get("summary_raw", ""))
+        if item.get("url") and matches_appraisal(item)
     }
     history_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(history_path, timeout=60)) as db:
@@ -257,7 +274,7 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, 
         if retry_missing:
             for url, payload in db.execute("SELECT url, payload FROM pending_items"):
                 item = json.loads(payload)
-                if url not in supplied and matches_appraisal_keywords(item.get("title", ""), item.get("summary_raw", "")):
+                if url not in supplied and matches_appraisal(item):
                     by_url[url] = item
         for channel_type, channel_id in CHANNELS.items():
             # Save the first scan before any network calls. A failed delivery
@@ -268,7 +285,8 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, 
                 ).rowcount == 1
                 for url, item in by_url.items():
                     posted = parse_published_at(item.get("published_at", ""))
-                    status = "baseline" if first_scan and posted and posted.date() < today else "pending"
+                    old = first_scan and posted and posted.date() < today and not file_topics(item)
+                    status = "baseline" if old else "pending"
                     db.execute("INSERT OR IGNORE INTO alerts VALUES (?, ?, ?)", (channel_id, url, status))
                     db.execute(
                         "INSERT OR REPLACE INTO pending_items SELECT ?, ? WHERE EXISTS "
@@ -308,7 +326,12 @@ def matches_feed_topic(item: Dict) -> bool:
         "title", "summary_raw", "document_type", "status", "category",
         "issuing_agency", "document_number", "code", "agency",
     )
-    return is_relevant_text(" ".join(str(item.get(field) or "") for field in fields))
+    return bool(file_topics(item)) or is_relevant_text(" ".join(str(item.get(field) or "") for field in fields))
+
+
+def uses_delivery_history(item):
+    # A timed VIB posting may also be discovered by the document reader.
+    return is_calendar_item(item) or is_vib_draft(item) or bool(file_topics(item))
 
 
 def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *, discovered=False) -> None:
@@ -323,12 +346,12 @@ def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *, d
             PRIMARY KEY (channel, doc))""")
         with db:
             for item in items:
-                if not is_calendar_item(item) or is_appraisal(item) or not matches_feed_topic(item):
+                if not uses_delivery_history(item) or is_appraisal(item) or not matches_feed_topic(item):
                     continue
                 posted = parse_published_at(item.get("published_at") or "")
                 # An issuance date can be weeks earlier than its first appearance.
                 # Only the observer knows which older entries have just appeared.
-                if not discovered and (not posted or posted.date() != today):
+                if not discovered and is_calendar_item(item) and (not posted or posted.date() != today):
                     continue
                 payload = json.dumps(item, ensure_ascii=False)
                 for channel in CHANNELS.values():
@@ -363,11 +386,11 @@ def send_crawled_info_to_whatsapp(
     if appraisals or Path(APPRAISAL_OUTPUT).is_file():
         send_appraisal_alerts(appraisals, history_path, now or datetime.now(VN_TZ))
     others = [item for item in items if not is_appraisal(item)]
-    calendar = [item for item in others if is_calendar_item(item)]
+    calendar = [item for item in others if uses_delivery_history(item)]
     if calendar or history_path.with_name("date_alerts.sqlite3").exists():
         send_calendar_alerts(calendar, history_path.parent, now or datetime.now(VN_TZ))
     messages = format_crawled_items([
-        item for item in others if not is_calendar_item(item) and matches_feed_topic(item)
+        item for item in others if not uses_delivery_history(item) and matches_feed_topic(item)
     ])
 
     for channel_type, channel_id in CHANNELS.items():
