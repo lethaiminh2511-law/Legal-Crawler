@@ -473,3 +473,40 @@ exit indicates at least one failed listing. Check `logs/date-watch.log` and
 `logs/moj-watch.log` for failures, missing pages and delayed deliveries.
 A successful listing check does not verify WhatsApp delivery or the text
 inside attachments.
+
+## Attachment-only topic matches
+
+The twelve monitored sections are listed in `crawlers/common/priority.py`.
+MOJ appraisal documents enter the queue from `moj_watch.py`. The other eleven
+enter from `date_watch.py`, including timed VIB draft rows. Enqueue after link
+extraction and before discarding articles without a topic. Check both
+`download_urls` and `attachment_urls`. Posts that already match the normal
+filter keep their existing delivery path. The first scan uses older articles
+as a baseline to avoid replaying historical alerts.
+
+On Debian or Ubuntu, install the readers and verify them as the cron user.
+
+```bash
+sudo apt-get install poppler-utils antiword libarchive-tools util-linux tesseract-ocr tesseract-ocr-vie tesseract-ocr-eng
+.venv/bin/python document_watch.py --check
+```
+
+Install the extra `document_watch.py` entry in `crontab_cmd.sh` once. Its own
+lock lets the five-minute polls run during OCR. The worker looks for pending
+files every minute. It downloads only allowlisted HTTPS sources, never runs
+macros and uses local extraction. It reads DOC, DOCX, PDF, ZIP and RAR,
+including nested folders. Sparse PDF pages get Vietnamese and English OCR.
+Word and PDF body text can qualify by itself. A matching file name cannot.
+The first matching attachment is enough. An alert includes the matching
+member name, topics, download URL and original posting. Delivery history is
+shared with the regular sender per document and channel.
+
+Keep `.state/document_jobs.sqlite3` with the other state files. The queue
+stores article metadata, links, retry status and OCR page progress. File
+contents are processed transiently. Inspect `logs/document-watch.log` for
+failures. Retried jobs survive articles rolling off the page. OCR resumes by
+PDF digest. Downloads are limited to 64 MiB, with 128 MiB total expanded,
+512 members, four archive levels and a per-attempt reader budget of 120
+seconds. Encrypted, damaged or oversized documents need manual review if
+retries keep failing. Confirmed matches are de-duplicated by the existing
+delivery queues. A successful reader check only confirms local tools.

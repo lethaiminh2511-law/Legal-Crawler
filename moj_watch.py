@@ -8,6 +8,7 @@ from pathlib import Path
 import requests
 
 from crawlers import moj
+from crawlers.common.document_queue import enqueue_documents
 from whatsapp_sender import APPRAISAL_HISTORY, parse_published_at, send_appraisal_alerts
 
 
@@ -67,12 +68,20 @@ def poll_once(*, state_dir: Path = APPRAISAL_HISTORY.parent, now: datetime | Non
             prior = previous.get(url, {})
             posted = parse_published_at(listing.get("published_at"))
             baseline = not previous and (not posted or (now.date() - posted.date()).days >= moj.APPRAISAL_DAYS)
-            current[url] = {"seen": stamp, "baseline": prior.get("baseline", baseline), "listing": listing}
+            # A new install must not blast last week's appraisal backlog when
+            # the asynchronous reader runs after the first delivery baseline.
+            scan_files = bool(previous) or bool(posted and posted.date() >= now.date())
+            if prior:
+                scan_files = prior.get("scan_files", bool(posted and posted.date() >= now.date()))
+            current[url] = {"seen": stamp, "baseline": prior.get("baseline", baseline),
+                            "scan_files": scan_files, "listing": listing}
         for url, record in current.items():
             if record["baseline"] or (url not in listings and not record.get("retry")):
                 continue
             listing = record["listing"]
             cached = cache.get(url)
+            if cached and not cached["detail"].get("download_urls") and stamp - cached["checked"] >= 300:
+                cached = None
             if cached and cached.get("listing") == listing:
                 article = moj.ParsedArticle(**cached["detail"])
             else:
@@ -90,6 +99,8 @@ def poll_once(*, state_dir: Path = APPRAISAL_HISTORY.parent, now: datetime | Non
             record.pop("retry", None)
             if moj.is_relevant_article(article):
                 matches.append(moj.article_to_json_dict(article))
+            elif record.get("scan_files"):
+                enqueue_documents("moj-appraisals", moj.article_to_json_dict(article), state_dir, now)
 
     # The first successful scan establishes a baseline. Later arrivals can have
     # a posting date older than the date window used by the regular digest.

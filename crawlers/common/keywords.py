@@ -135,7 +135,7 @@ TOPIC_KEYWORDS = [
 RD_PATTERN = re.compile(r"(?<!\w)r\s*&\s*d(?!\w)")
 
 
-def keyword_hits(text: str, keywords: list[str]) -> list[str]:
+def keyword_hits(text: str, keywords: list[str], *, whole_words: bool = False) -> list[str]:
     haystack = unicodedata.normalize("NFC", normalize_for_search(text).replace("\ufeff", ""))
     hits = []
 
@@ -145,7 +145,10 @@ def keyword_hits(text: str, keywords: list[str]) -> list[str]:
             if RD_PATTERN.search(unescape(haystack)):
                 hits.append(keyword)
         elif normalized_keyword and normalized_keyword in haystack:
-            hits.append(keyword)
+            # Long attachments frequently contain "thông tin giải quyết". It
+            # must not be reported as a hit for the unrelated topic "tin giả".
+            if not whole_words or re.search(r"(?<!\w)" + re.escape(normalized_keyword) + r"(?!\w)", haystack):
+                hits.append(keyword)
 
     return sorted(set(hits))
 
