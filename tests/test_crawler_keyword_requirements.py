@@ -1,10 +1,15 @@
 import inspect
 import unittest
+from importlib import import_module
 from pathlib import Path
+from types import SimpleNamespace
+from unicodedata import normalize
 
 from crawlers.bokhcn import crawl_bo_khoa_hoc_cong_nghe
 from crawlers.bokhcn import is_relevant_article as is_relevant_bokhcn
 from crawlers.common.models import ParsedArticle as CommonArticle
+from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, keyword_hits
+from crawlers.moj import APPRAISAL_URL
 from crawlers.duthaoonline import ParsedArticle as DuthaoOnlineArticle
 from crawlers.duthaoonline import is_relevant_article as is_relevant_duthaoonline
 from crawlers.vbdt_hcm import ParsedArticle as VbdtHcmArticle
@@ -16,6 +21,44 @@ from crawlers.vbcp import ParsedDocument, is_relevant_document
 
 
 class CrawlerKeywordRequirementsTest(unittest.TestCase):
+    def test_new_topics_are_explicit_and_unique(self):
+        for topic in ("công nghiệp bán dẫn", "công nghệ số trọng điểm", "R&D"):
+            with self.subTest(topic=topic):
+                self.assertEqual(TOPIC_KEYWORDS.count(topic), 1)
+                self.assertNotIn(topic, LEGAL_KEYWORDS)
+                self.assertIn(topic, keyword_hits(topic.upper(), TOPIC_KEYWORDS))
+        self.assertEqual(keyword_hits("R&D, r & d, R&amp;D", TOPIC_KEYWORDS), ["R&D"])
+
+    def test_new_topics_require_legal_context_across_sources(self):
+        # Blank source metadata prevents category names from satisfying either group.
+        item = SimpleNamespace(
+            source="", category="", category_url="", document_type="", status="",
+            issuing_agency="", document_number="", code="", agency="",
+        )
+        cases = [
+            ("Nghị định về công nghiệp bán dẫn", "", True),
+            ("Dự thảo", normalize("NFD", "CÔNG NGHIỆP BÁN DẪN"), True),
+            ("Thông tư", "Công nghệ số trọng điểm", True),
+            ("Quyết định về R&D", "", True),
+            ("Nghị định", "kinh phí (r & d)", True),
+            ("Dự thảo", "quỹ R&amp;D", True),
+            ("Dự thảo", "R&Digital và HR&D", False),
+            ("Nghị định", "kế hoạch chung", False),
+            ("Công nghiệp bán dẫn", "Công nghệ số trọng điểm và R&D", False),
+        ]
+        for path in sorted(Path("crawlers").glob("*.py")):
+            if path.name == "__init__.py":
+                continue
+            source = import_module(f"crawlers.{path.stem}")
+            matches = source.is_relevant_document if path.stem == "vbcp" else source.is_relevant_article
+            categories = ["", APPRAISAL_URL] if path.stem == "moj" else [""]
+            for category in categories:
+                item.category_url = category
+                for title, summary, expected in cases:
+                    with self.subTest(source=path.stem, category=category, title=title, summary=summary):
+                        item.title, item.summary_raw = title, summary
+                        self.assertEqual(matches(item), expected)
+
     def test_draft_crawlers_require_legal_and_topic_keywords_by_default(self):
         cases = [
             (

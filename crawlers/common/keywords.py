@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+import re
+import unicodedata
+from html import unescape
+
 from .text import normalize_for_search
 
 
@@ -49,6 +53,9 @@ TOPIC_KEYWORDS = [
     "chuyển đổi số",
     "kinh tế số",
     "công nghệ số",
+    "công nghệ số trọng điểm",
+    "công nghiệp bán dẫn",
+    "R&D",
     "công nghệ cao",
     "ứng dụng di động",
     "khoa học, công nghệ và đổi mới sáng tạo",
@@ -124,13 +131,20 @@ TOPIC_KEYWORDS = [
 ]
 
 
+# Accept spacing around the ampersand without matching longer codes like HR&D.
+RD_PATTERN = re.compile(r"(?<!\w)r\s*&\s*d(?!\w)")
+
+
 def keyword_hits(text: str, keywords: list[str]) -> list[str]:
-    haystack = normalize_for_search(text)
+    haystack = unicodedata.normalize("NFC", normalize_for_search(text).replace("\ufeff", ""))
     hits = []
 
     for keyword in keywords:
         normalized_keyword = normalize_for_search(keyword)
-        if normalized_keyword and normalized_keyword in haystack:
+        if normalized_keyword == "r&d":
+            if RD_PATTERN.search(unescape(haystack)):
+                hits.append(keyword)
+        elif normalized_keyword and normalized_keyword in haystack:
             hits.append(keyword)
 
     return sorted(set(hits))
