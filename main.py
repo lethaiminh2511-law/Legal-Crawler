@@ -44,7 +44,7 @@ def run_crawlers(*, appraisals_only: bool = False):
     selected_window = resolve_window("auto")
 
     for crawler_file in crawler_files:
-        print(f"▶ Running: {crawler_file.name}")
+        print(f"▶ Running: {crawler_file.name}", flush=True)
         module_name = f"crawlers.{crawler_file.stem}"
         if appraisals_only:
             crawler_args = [
@@ -86,14 +86,14 @@ def run_crawlers(*, appraisals_only: bool = False):
     return True
 
 
-def run_whatsapp_sender():
+def run_whatsapp_sender() -> int:
     whatsapp_file = Path("whatsapp_sender.py")
 
     if not whatsapp_file.exists():
         print("❌ whatsapp_sender.py not found")
-        return
+        return 1
 
-    print("\n📱 Running WhatsApp sender...")
+    print("\n📱 Running WhatsApp sender...", flush=True)
 
     try:
         subprocess.run(
@@ -101,10 +101,11 @@ def run_whatsapp_sender():
             check=True
         )
         print("✅ WhatsApp sender completed.")
+        return 0
 
     except subprocess.CalledProcessError as e:
-        traceback.print_exc()
         print(f"❌ WhatsApp sender failed (exit code {e.returncode})")
+        return e.returncode
 
 
 def main():
@@ -112,10 +113,10 @@ def main():
         print("⚠️ Some sources failed. Continuing with the available feeds.")
     if not run_crawlers(appraisals_only=True):
         print("⚠️ MOJ appraisal refresh failed. Sending available feeds.")
-    run_whatsapp_sender()
+    return run_whatsapp_sender()
 
 
 if __name__ == "__main__":
     # Record mixed feeds even if today's undated-time posts fail the topic filter.
     os.environ["LEGAL_CALENDAR_DISCOVERY"] = ".state/calendar_sources"
-    main()
+    raise SystemExit(main())

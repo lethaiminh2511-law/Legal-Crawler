@@ -37,6 +37,40 @@ Bot không đọc lại toàn bộ hồ sơ, không rà soát tin đã bị lọ
    Dữ liệu tại ~/.legal-crawler-ai/review.db (thư mục 0700). Worker xóa bản ghi
    quá 30 ngày khi chạy. Khi ngừng triển khai cần quản lý tệp và bản sao lưu riêng.
 
+## Khi không nhận được tin gốc trên WhatsApp
+
+Trên máy chủ, dùng cùng tài khoản và cấu hình với cron. Lệnh này chỉ đọc trạng
+thái phiên và quyền của từng kênh. Lệnh không đăng tin, gọi OpenAI hay sửa hàng đợi.
+
+```bash
+cd /workspace/Legal-Crawler
+.venv/bin/python whatsapp_sender.py --check
+```
+
+- Phiên cần ở trạng thái `WORKING`. Nếu thấy `SCAN_QR_CODE`, liên kết lại thiết bị
+  trong WAHA. Kiểm tra cả hai kênh `main` và `test` có quyền `OWNER` hoặc `ADMIN`.
+- Với HTTP 401, kiểm tra khóa của tiến trình cron. Bot ưu tiên `WAHA_API_KEY`,
+  sau đó là `WHATSAPP_API_KEY`, bỏ qua giá trị trống và bản băm `sha512:` của
+  máy chủ. Giữ khóa gốc ngoài Git. Với HTTP 403, kiểm tra quyền gọi API và quyền
+  đăng bài. Với HTTP 5xx, đối chiếu log WAHA cùng thời điểm.
+- Nếu kiểm tra đạt nhưng vẫn gặp lỗi, xem mã HTTP của `/api/sendText` trong
+  `logs/cron.log`. Kiểm tra quyền đọc không đảm bảo gửi được tin.
+
+Mỗi cặp tin và kênh là một lượt gửi. `sent` đếm lượt WAHA nhận yêu cầu, `failed`
+đếm lượt lỗi trong lần chạy này, `deferred` đếm lượt đang chờ đến hạn thử lại.
+Nếu còn lỗi hoặc lượt phải chờ, `main.py` trả mã khác 0. Tin theo khung giờ được
+lưu tại `.state/date_alerts.sqlite3` trước khi gửi. Giữ nguyên thư mục `.state`
+khi cập nhật. Cron `date_watch.py` mỗi 5 phút sẽ thử lại những kênh chưa xác nhận.
+Hồ sơ thẩm định vẫn dùng `moj_watch.py`. Nếu WAHA đã nhận tin nhưng mất phản hồi,
+lần thử lại có thể gây trùng.
+
+Với tin theo giờ bị lỗi **trước bản sửa**, kiểm tra lại tệp JSON và đối chiếu
+trên cả hai kênh. Bản cũ có thể chưa lưu lịch sử. Chỉ khi còn đúng dữ liệu của
+ngày hiện tại và đã xác minh cả khung trưa bị thiếu trên cả hai kênh mới dùng
+`.venv/bin/python whatsapp_sender.py --window midday`. Lệnh này **gửi thật**,
+có thể xử lý cả các lượt đang chờ đến hạn. Không chạy lại toàn bộ crawler để
+khôi phục dữ liệu cũ vì các tệp JSON có thể bị ghi đè.
+
 ## Gửi phân tích lên WhatsApp
 
 Đặt cả hai biến trên thành 1 ở tiến trình gửi tin và tiến trình phân tích.

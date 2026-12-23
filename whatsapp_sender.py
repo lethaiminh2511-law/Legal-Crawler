@@ -1,19 +1,22 @@
-import os
-import json
-import requests
 import argparse
-import legal_ai
+import hashlib
+import json
 import logging
+import os
 import sqlite3
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta
 from time import sleep
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+import requests
 from dotenv import load_dotenv
 
+import legal_ai
 from crawlers.common.keywords import is_relevant_text
 from crawlers.common.priority import file_topics, is_vib_draft
 from crawlers.common.tracking import document_key, is_calendar_item
@@ -24,8 +27,9 @@ from crawlers.moj import (
 
 load_dotenv()
 
-SESSION_NAME = os.getenv("SESSION_NAME", "default")
-WAHA_API_KEY = os.getenv("WAHA_API_KEY", os.getenv("WHATSAPP_API_KEY"))
+WAHA_API = "http://localhost:3000/api"
+SESSION_STATES = ("WORKING", "STARTING", "STOPPED", "FAILED", "SCAN_QR_CODE",
+                  "PASSKEY_REQUIRED", "PASSKEY_CONFIRMATION_REQUIRED")
 CHANNELS = {
     "main": "120363409024011943@newsletter",
     "test": "120363428624809722@newsletter"
@@ -42,23 +46,96 @@ WINDOWS = {
 }
 
 
+def session_name() -> str:
+    return os.getenv("SESSION_NAME", "").strip() or "default"
+
+
+def waha_headers() -> dict[str, str]:
+    # A sha512: value belongs to the server. The client needs the original key.
+    for name in ("WAHA_API_KEY", "WHATSAPP_API_KEY"):
+        key = os.getenv(name, "").strip()
+        if key and not key.lower().startswith("sha512:"):
+            return {"X-Api-Key": key}
+    return {}
+
+
+def waha_result(response: requests.Response) -> dict:
+    if not 200 <= response.status_code < 300:
+        raise requests.HTTPError(response=response)
+    payload = response.json()
+    if not isinstance(payload, dict) or payload.get("error") or payload.get("success") is False:
+        raise ValueError("WAHA rejected the request")
+    if isinstance(payload.get("statusCode"), int) and payload["statusCode"] >= 400:
+        raise ValueError("WAHA reported an error")
+    return payload
+
+
+def waha_error(exc: Exception) -> str:
+    # WAHA error bodies may echo the request, including credentials and message text.
+    response = getattr(exc, "response", None)
+    if response is None:
+        if isinstance(exc, requests.ConnectionError):
+            return "ConnectionError - check the WAHA service on localhost:3000"
+        if isinstance(exc, ValueError):
+            return "invalid or unconfirmed WAHA response"
+        return type(exc).__name__
+    code = response.status_code
+    hint = {
+        400: "check the request and chat ID",
+        401: "check WAHA_API_KEY or WHATSAPP_API_KEY (client key)",
+        403: "check API permissions and channel role",
+        404: "check the API route, SESSION_NAME and channel ID",
+        422: "check session status and request parameters",
+        429: "rate limited",
+    }.get(code, "check WAHA logs")
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    state = payload.get("status") if isinstance(payload, dict) else None
+    detail = f" session={state}" if state in SESSION_STATES else ""
+    return f"HTTP {code}{detail} - {hint}"
+
+
+def check_waha() -> bool:
+    """Inspect the session and channel permissions without sending or touching queues."""
+    session = quote(session_name(), safe="")
+
+    def inspect(path, label, field, allowed):
+        try:
+            response = requests.get(f"{WAHA_API}/{path}", headers=waha_headers(),
+                                    timeout=10, allow_redirects=False)
+            value = waha_result(response).get(field)
+        except (requests.RequestException, ValueError) as exc:
+            logging.error("WAHA check %s failed (%s)", label, waha_error(exc))
+            return None
+        value = value if value in allowed else "UNKNOWN"
+        print(f"WAHA {label} {field}={value}", flush=True)
+        return value
+
+    if inspect(f"sessions/{session}", "session", "status", SESSION_STATES) != "WORKING":
+        return False
+    ok = True
+    for name, channel in CHANNELS.items():
+        path = f"{session}/channels/{quote(channel, safe='')}"
+        role = inspect(path, name, "role", ("OWNER", "ADMIN", "SUBSCRIBER"))
+        if role not in ("OWNER", "ADMIN"):
+            ok = False
+    return ok
+
+
 def send_whatsapp_text(message: str, channel_id: str) -> dict:
-
-    url = "http://localhost:3000/api/sendText"
-    headers = {
-        "X-Api-Key": WAHA_API_KEY,
-        "Content-Type": "application/json",
-    }
     data = {
-        "session": SESSION_NAME,
+        "session": session_name(),
         "chatId": channel_id,
-        "text": message
+        "text": message,
     }
-
-    response = requests.post(url, json=data, headers=headers, timeout=30)
-    response.raise_for_status()
-    result = response.json()
-    if not isinstance(result, dict) or not result or result.get("error") or result.get("success") is False:
+    response = requests.post(f"{WAHA_API}/sendText", json=data, headers=waha_headers(),
+                             timeout=30, allow_redirects=False)
+    result = waha_result(response)
+    if result.get("ack") == -1 or result.get("ackName") == "ERROR":
+        raise ValueError("WAHA reported a failed message")
+    if not result.get("id") and result.get("success") is not True:
         raise ValueError("WhatsApp did not confirm the message")
     return result
 
@@ -72,7 +149,7 @@ def try_send(message: str, channel_type: str, channel_id: str) -> bool:
         send_whatsapp_text(message, channel_id)
         return True
     except (requests.RequestException, ValueError) as exc:
-        logging.warning("WhatsApp send failed for %s (%s)", channel_type, type(exc).__name__)
+        logging.warning("WhatsApp send failed for %s (%s)", channel_type, waha_error(exc))
         return False
 
 
@@ -268,7 +345,22 @@ def matches_appraisal(item):
     return matches_appraisal_keywords(item.get("title", ""), item.get("summary_raw", "")) or bool(file_topics(item))
 
 
-def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, *, retry_missing=False) -> None:
+@dataclass
+class DeliveryReport:
+    sent: int = 0
+    failed: int = 0
+    deferred: int = 0
+
+    def record(self, success: bool) -> bool:
+        if success:
+            self.sent += 1
+        else:
+            self.failed += 1
+        return success
+
+
+def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, *, retry_missing=False) -> DeliveryReport:
+    report = DeliveryReport()
     if now.tzinfo is None:
         now = now.replace(tzinfo=VN_TZ)
     today = now.astimezone(VN_TZ).date()
@@ -327,7 +419,7 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, 
                         (channel_id, url),
                     ).fetchone():
                         continue
-                    if not send_article(by_url[url], channel_type, channel_id):
+                    if not report.record(send_article(by_url[url], channel_type, channel_id)):
                         logging.warning("Retry MOJ alert on next scan: %s", url)
                         continue
                     db.execute("UPDATE alerts SET status = 'sent' WHERE channel = ? AND url = ?", (channel_id, url))
@@ -335,6 +427,7 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, 
         with db:
             db.execute("DELETE FROM pending_items WHERE NOT EXISTS (SELECT 1 FROM alerts "
                        "WHERE alerts.url=pending_items.url AND status='pending')")
+    return report
 
 
 def matches_feed_topic(item: Dict) -> bool:
@@ -347,13 +440,23 @@ def matches_feed_topic(item: Dict) -> bool:
     return bool(file_topics(item)) or is_relevant_text(" ".join(str(item.get(field) or "") for field in fields))
 
 
-def uses_delivery_history(item):
+def eligible_for_early_delivery(item):
     # A timed VIB posting may also be discovered by the document reader.
     return is_calendar_item(item) or is_vib_draft(item) or bool(file_topics(item))
 
 
-def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *, discovered=False) -> None:
-    """Share a durable per-document, per-channel queue with the regular digest."""
+def delivery_key(item: dict) -> str:
+    key = document_key(item)
+    if key:
+        return key
+    # Legacy feed entries without URLs must not all share the empty primary key.
+    fields = [item.get(field) for field in ("source", "title", "published_at", "summary_raw")]
+    return "no-url:" + hashlib.sha256(json.dumps(fields).encode()).hexdigest()
+
+
+def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *, discovered=False) -> DeliveryReport:
+    """Only the scheduled digest can add regular timed news. Any poll can retry it."""
+    report = DeliveryReport()
     if now.tzinfo is None:
         now = now.replace(tzinfo=VN_TZ)
     today = now.astimezone(VN_TZ).date()
@@ -364,7 +467,9 @@ def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *, d
             PRIMARY KEY (channel, doc))""")
         with db:
             for item in items:
-                if not uses_delivery_history(item) or is_appraisal(item) or not matches_feed_topic(item):
+                if discovered and not eligible_for_early_delivery(item):
+                    continue
+                if is_appraisal(item) or not matches_feed_topic(item):
                     continue
                 posted = parse_published_at(item.get("published_at") or "")
                 # An issuance date can be weeks earlier than its first appearance.
@@ -372,10 +477,15 @@ def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *, d
                 if not discovered and is_calendar_item(item) and (not posted or posted.date() != today):
                     continue
                 payload = json.dumps(item, ensure_ascii=False)
+                doc = delivery_key(item)
                 for channel in CHANNELS.values():
                     db.execute("INSERT OR IGNORE INTO deliveries(channel,doc,payload) VALUES (?,?,?)",
-                               (channel, document_key(item), payload))
+                               (channel, doc, payload))
         for name, channel in CHANNELS.items():
+            report.deferred += db.execute(
+                "SELECT COUNT(*) FROM deliveries WHERE channel=? AND payload IS NOT NULL AND retry_after>?",
+                (channel, now.timestamp()),
+            ).fetchone()[0]
             due = db.execute("SELECT doc FROM deliveries WHERE channel=? AND payload IS NOT NULL "
                              "AND retry_after<=? ORDER BY rowid", (channel, now.timestamp())).fetchall()
             for (doc,) in due:
@@ -389,38 +499,37 @@ def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *, d
                     if not matches_feed_topic(item):
                         db.execute("DELETE FROM deliveries WHERE channel=? AND doc=?", (channel, doc))
                         continue
-                    if send_article(item, name, channel):
+                    if report.record(send_article(item, name, channel)):
                         db.execute("UPDATE deliveries SET payload=NULL WHERE channel=? AND doc=?", (channel, doc))
                     else:
                         db.execute("UPDATE deliveries SET retry_after=? WHERE channel=? AND doc=?",
                                    (int(now.timestamp()) + 240, channel, doc))
                 sleep(IDLE_BETWEEN_MESSAGES)
+    return report
 
 
 def send_crawled_info_to_whatsapp(
     items: List[Dict], *, history_path: Path = APPRAISAL_HISTORY, now: Optional[datetime] = None
-) -> None:
+) -> DeliveryReport:
+    now = now or datetime.now(VN_TZ)
+    report = DeliveryReport()
     appraisals = [item for item in items if is_appraisal(item)]
     if appraisals or Path(APPRAISAL_OUTPUT).is_file():
-        send_appraisal_alerts(appraisals, history_path, now or datetime.now(VN_TZ))
+        report = send_appraisal_alerts(appraisals, history_path, now)
     others = [item for item in items if not is_appraisal(item)]
-    calendar = [item for item in others if uses_delivery_history(item)]
-    if calendar or history_path.with_name("date_alerts.sqlite3").exists():
-        send_calendar_alerts(calendar, history_path.parent, now or datetime.now(VN_TZ))
-    articles = [
-        item for item in others if not uses_delivery_history(item) and matches_feed_topic(item)
-    ]
-
-    for channel_type, channel_id in CHANNELS.items():
-        if articles:
-            for article in articles:
-                send_article(article, channel_type, channel_id)
-                sleep(IDLE_BETWEEN_MESSAGES)
-        elif not items and channel_type != "main":
-            try_send("Không có thông tin mới được crawl.", channel_type, channel_id)
+    if others or history_path.with_name("date_alerts.sqlite3").exists():
+        queued = send_calendar_alerts(others, history_path.parent, now)
+        report.sent += queued.sent
+        report.failed += queued.failed
+        report.deferred += queued.deferred
+    if not items and not (report.sent or report.failed or report.deferred):
+        for name, channel in CHANNELS.items():
+            if name != "main":
+                report.record(try_send("Không có thông tin mới được crawl.", name, channel))
+    return report
 
 
-if __name__ == "__main__":
+def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Send crawled legal articles to WhatsApp for the configured cron window."
     )
@@ -437,11 +546,21 @@ if __name__ == "__main__":
             "afternoon before 19:30, otherwise evening."
         ),
     )
-    args = parser.parse_args()
+    parser.add_argument("--check", action="store_true", help="Check WAHA session and roles without sending")
+    args = parser.parse_args(argv)
+    if args.check:
+        return 0 if check_waha() else 1
 
     crawled_items = load_crawled_items()
-    selected_window = resolve_window(args.window)
-    crawled_items = filter_items_by_window(crawled_items, selected_window)
-    print(f"Selected {len(crawled_items)} item(s) for {selected_window} WhatsApp window.")
+    now = datetime.now(VN_TZ)
+    selected_window = resolve_window(args.window, now)
+    crawled_items = filter_items_by_window(crawled_items, selected_window, now)
+    print(f"Selected {len(crawled_items)} item(s) for {selected_window} WhatsApp window.", flush=True)
 
-    send_crawled_info_to_whatsapp(crawled_items)
+    report = send_crawled_info_to_whatsapp(crawled_items, now=now)
+    print(f"WhatsApp deliveries: sent={report.sent} failed={report.failed} deferred={report.deferred}", flush=True)
+    return 1 if report.failed or report.deferred else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
