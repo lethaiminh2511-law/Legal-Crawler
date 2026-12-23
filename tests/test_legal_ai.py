@@ -141,7 +141,7 @@ class LegalAI(unittest.TestCase):
         send.assert_not_called()
 
     def test_model_notice_only_on_ai_updates(self):
-        notice = "_Phần tóm tắt và đánh giá dưới đây được thực hiện bởi Luật sư ChatGPT 5.4 mini_"
+        notice = "_Phần tóm tắt và đánh giá dưới đây được thực hiện bởi trợ lý pháp lý ChatGPT 5.4 mini_"
         self.assertNotIn(notice, sender.article_text(ITEM))
         for scope in ("listing", "attachment excerpt: draft.pdf"):
             for result in (RESULT, dict(RESULT, impacts=[])):
