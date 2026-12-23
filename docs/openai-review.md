@@ -1,7 +1,7 @@
 # Phân tích bằng OpenAI và gửi kết quả lên WhatsApp
 
 Mặc định tắt. Sau khi triển khai, tin WhatsApp vẫn theo bộ lọc, lịch và nội dung cũ.
-Khi bật, worker đọc tiêu đề và summary_raw của tin được định dạng, hoặc trích đoạn
+Khi bật, `main.py` xử lý hàng đợi sau khi gửi tin gốc. AI đọc tiêu đề và summary_raw của tin được định dạng, hoặc trích đoạn
 quanh từ khóa trong tệp khớp đầu tiên mà document_watch đã đọc. Tối đa 16.000 byte
 cho mỗi đầu vào. OCR có thể chỉ cung cấp một trang. Tin có trích đoạn dùng trích đoạn đó kèm tiêu đề.
 Bot không đọc lại toàn bộ hồ sơ, không rà soát tin đã bị lọc, không đưa hồ sơ khách hàng lên WhatsApp. Chỉ bật trên nguồn công khai được phép xử lý qua OpenAI.
@@ -12,12 +12,13 @@ Bot không đọc lại toàn bộ hồ sơ, không rà soát tin đã bị lọ
    https://platform.openai.com/settings/organization/billing/credit-grants .
    Xác minh số dư, kỳ hạn, trạng thái tự nạp và mọi khoản trả phí trước khi bật.
    Dùng project riêng được công ty cho phép trong đúng tổ chức. Tạo key giới hạn
-   quyền ghi Responses và cấp cho worker qua tệp bí mật, chỉ tài khoản chạy cron
+   quyền ghi Responses và cấp cho bot qua tệp bí mật, chỉ tài khoản chạy cron
    được đọc (0600). Không gửi key trong chat, không lưu trong Git.
 2. Triển khai nhánh đã duyệt vào /workspace/Legal-Crawler. Dùng môi trường Python
    hiện có với requests và python-dotenv. Chạy từ thư mục gốc trước khi bật.
    `python -m unittest discover -s tests`
-3. Thêm các dòng sau vào cấu hình .env riêng của máy chủ, đổi đường dẫn thực tế.
+3. Đặt các biến sau trên máy chủ. Thay đường dẫn và ngày dừng theo hạn mức đã duyệt.
+   Nếu dùng `.env`, giữ cấu hình riêng trên máy chủ, không đưa thay đổi này lên Git.
    Ngày dừng là đầu ngày theo giờ Việt Nam. Ví dụ dưới dừng trước kỳ tiếp theo.
 
    ```dotenv
@@ -27,15 +28,31 @@ Bot không đọc lại toàn bộ hồ sơ, không rà soát tin đã bị lọ
    LEGAL_AI_KEY_FILE=/run/secrets/legal-crawler-openai
    ```
 
-4. Dùng cùng user cho các cron. Chỉ bổ sung dòng legal_ai.py trong crontab_cmd.sh
-   nếu chưa có, giữ nguyên các lịch khác. Worker chạy mỗi 5 phút, tối đa 4 yêu cầu
-   mỗi lần và 20 lần thử/ngày cho mỗi DB, kể cả lỗi. Xem logs/legal-ai.log.
-   HTTP 400/401/403/404/429 khóa các lượt còn lại trong ngày. Kiểm tra cấu hình,
-   quyền và số dư trước khi chạy lại. Nếu chưa muốn gửi dữ liệu ra ngoài, giữ
-   LEGAL_AI_ENABLED=0. Tắt bằng cùng biến này và dừng worker đang chạy nếu cần.
-5. Đọc kết quả bằng lệnh bên dưới. Kiểm tra trích dẫn và phạm vi nguồn trước khi dùng.
-   Dữ liệu tại ~/.legal-crawler-ai/review.db (thư mục 0700). Worker xóa bản ghi
-   quá 30 ngày khi chạy. Khi ngừng triển khai cần quản lý tệp và bản sao lưu riêng.
+4. Kiểm tra cục bộ từ thư mục gốc bằng chính tài khoản chạy lịch.
+
+   ```bash
+   .venv/bin/python main.py --check-ai
+   ```
+
+   Lệnh chỉ kiểm tra cấu hình, ngày dừng, quyền và khả năng đọc tệp khóa. Lệnh
+   không quét nguồn, không gọi API, không gửi tin và không sửa hàng đợi. Cần thấy
+   `AI config OK: mode=WhatsApp` nếu muốn gửi phân tích lên kênh. Chế độ `private`
+   chỉ lưu kết quả tại máy chủ. Lệnh này không kiểm tra số dư hay hiệu lực khóa.
+
+5. Giữ lịch `main.py` hiện tại và các lịch quét nguồn. Không cần cron riêng cho
+   `legal_ai.py`. Nếu đã cài dòng đó, bỏ riêng dòng đó khi chuyển sang lịch mới.
+   Dùng cùng tài khoản và thư mục dữ liệu cho các lịch. Xem `logs/cron.log` nếu
+   dùng lịch mẫu. Mỗi lần chạy `main.py` có thể dùng hết số lượt còn lại trong
+   hạn mức 20 lượt/ngày cho mỗi cơ sở dữ liệu, tính cả lần thử lỗi. Lỗi HTTP
+   400/401/403/404/429 của OpenAI khóa các lượt còn lại trong ngày.
+6. Dòng `AI reviews` cho biết số kết quả hợp lệ mới (`ready`), lỗi phân tích
+   (`errors`), số bài còn chờ (`pending`) và số tin phân tích đã gửi hoặc lỗi
+   (`notices_sent`, `notices_failed`). Lỗi cấu hình AI, lỗi phân tích hay lỗi gửi
+   phân tích trả mã khác 0. Lỗi gửi tin gốc vẫn được báo riêng. Nếu thiếu
+   `LEGAL_AI_UNTIL`, bot gửi tin gốc và báo lỗi trước khi gọi OpenAI.
+7. Dữ liệu nằm tại `~/.legal-crawler-ai/review.db` (thư mục 0700). Bot xóa bản
+   ghi quá 30 ngày khi xử lý hàng đợi. Quản lý tệp và bản sao lưu riêng khi ngừng
+   triển khai. Đặt `LEGAL_AI_ENABLED=0` để tắt AI trong các lần chạy tiếp theo.
 
 ## Khi không nhận được tin gốc trên WhatsApp
 
@@ -73,7 +90,7 @@ khôi phục dữ liệu cũ vì các tệp JSON có thể bị ghi đè.
 
 ## Gửi phân tích lên WhatsApp
 
-Đặt cả hai biến trên thành 1 ở tiến trình gửi tin và tiến trình phân tích.
+Đặt `LEGAL_AI_ENABLED=1` và `LEGAL_AI_WHATSAPP=1`.
 Để chỉ phân tích nội bộ, bỏ LEGAL_AI_WHATSAPP hoặc đặt bằng 0.
 Chạy lại tiến trình nếu biến môi trường đang được nạp cố định.
 
@@ -84,7 +101,11 @@ và liên kết gốc. Chỉ báo cáo nội bộ có đối chiếu khách hàn
 không bảo đảm AI diễn giải đúng. Tin chưa hoàn thành hoặc cần kiểm tra thủ công
 không có thông báo AI. Không tự gửi lại toàn bộ kết quả cũ khi bật tính năng.
 
-Mỗi kênh thử gửi tối đa ba lần, cách nhau ít nhất năm phút, dùng lại kết quả đã lưu.
+Các lần quét nhanh MOJ, trang chỉ ghi ngày và tệp đính kèm vẫn gửi tin gốc theo
+lịch riêng. Các bài đó được phân tích ở lần chạy `main.py` kế tiếp. Chạy riêng
+`whatsapp_sender.py` chỉ gửi tin gốc và ghi hàng đợi. Bản phân tích được gửi riêng
+cho từng kênh, tối đa ba lần thử. Nếu gửi lỗi, bot dùng lại kết quả đã lưu khi
+`main.py` chạy tiếp sau ít nhất năm phút.
 Nếu mất phản hồi sau khi WhatsApp đã nhận tin thì lần thử lại có thể gây trùng.
 Khi bật lại, các tin đã xếp hàng trước khi tắt vẫn có thể được gửi trong thời hạn lưu.
 
@@ -111,7 +132,7 @@ chưa đủ để kết luận khách hàng không liên quan.
 
 ## Chi phí
 
-Worker dùng gpt-5.4-mini qua Responses API với store=false và tối đa 2.000 token
+Bot dùng gpt-5.4-mini qua Responses API với store=false và tối đa 2.000 token
 đầu ra. Có thể phát sinh phí nếu tổ chức có thanh toán riêng và hết credits.
-Giới hạn số lượt không phải giới hạn tiền. Không có API kiểm tra số dư trong worker.
+Giới hạn số lượt không phải giới hạn tiền. Không có API kiểm tra số dư trong bot.
 Không bật nếu cần bảo đảm chi phí bằng 0 mà chưa xác minh được cấu hình thanh toán.

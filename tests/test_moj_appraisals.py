@@ -150,7 +150,7 @@ class AppraisalTest(unittest.TestCase):
         self.assertEqual(sender.filter_items_by_window([item, other, stale], "auto", NOW), [item])
 
     def test_schedule_refreshes_all_sources_and_one_dedicated_appraisal_feed_before_whatsapp(self):
-        with patch.object(main.subprocess, "run") as run:
+        with patch.object(main.subprocess, "run") as run, patch.object(main.legal_ai, "run_pending"):
             main.main()
         calls = [call.args[0] for call in run.call_args_list]
         regular = [f"crawlers.{p.stem}" for p in Path("crawlers").glob("*.py") if p.stem != "__init__"]

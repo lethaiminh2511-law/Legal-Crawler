@@ -1,6 +1,7 @@
-"""Optional private review queue. The sender never calls OpenAI or waits for AI."""
+"""Optional private reviews, processed in main after original WhatsApp alerts."""
 import argparse
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime
 import hashlib
 import json
@@ -41,8 +42,12 @@ SCHEMA = obj(summary=STRING, quote=STRING, impacts=dict(type="array", items=obj(
     reason=STRING, quote=STRING)))
 
 
+def review_dir():
+    return Path(os.getenv("LEGAL_AI_DIR") or Path.home() / ".legal-crawler-ai")
+
+
 def connect():
-    root = Path(os.getenv("LEGAL_AI_DIR") or Path.home() / ".legal-crawler-ai")
+    root = review_dir()
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
     if root.stat().st_mode & 0o077:
         raise PermissionError("AI directory must be private (0700)")
@@ -115,7 +120,14 @@ def analyze(body, key):
     return result
 
 
-def process(db, key):
+@dataclass
+class RunStats:
+    ready: int = 0
+    errors: int = 0
+    quota_reached: bool = False
+
+
+def process(db, key, *, stats=None):
     now = int(time.time())
     day = datetime.now(VN_TZ).date().isoformat()
     with db:
@@ -127,6 +139,8 @@ def process(db, key):
             return False
         db.execute("INSERT OR IGNORE INTO quota VALUES (?,0)", (day,))
         if not db.execute("UPDATE quota SET used=used+1 WHERE day=? AND used<?", (day, LIMIT)).rowcount:
+            if stats is not None:
+                stats.quota_reached = True
             return False
         uid, body, attempts = row
         db.execute("UPDATE jobs SET attempts=attempts+1,due=? WHERE id=?", (now+600, uid))
@@ -144,6 +158,11 @@ def process(db, key):
                 db.execute("UPDATE quota SET used=? WHERE day=?", (LIMIT, day))
     with db:
         db.execute("UPDATE jobs SET status=?,result=? WHERE id=?", (status, data, uid))
+    if stats is not None:
+        if status == "ready":
+            stats.ready += 1
+        else:
+            stats.errors += 1
     return not stop
 
 
@@ -201,14 +220,15 @@ def vietnamese_notice(url, scope, result):
 
 
 def deliver_notices(db, channels, send):
+    sent = failed = 0
     if not publishing():
-        return
+        return sent, failed
     for name, channel in channels.items():
         now = int(time.time())
         rows = db.execute("""SELECT j.id,j.url,j.scope,j.result FROM notices n
             JOIN jobs j ON j.id=n.job WHERE n.channel=? AND j.status='ready'
-            AND n.sent=0 AND n.attempts<3 AND n.due<=? ORDER BY n.rowid LIMIT 8""",
-            (channel, now)).fetchall()
+            AND n.sent=0 AND n.attempts<3 AND n.due<=? ORDER BY n.rowid LIMIT ?""",
+            (channel, now, LIMIT)).fetchall()
         for uid, url, scope, raw in rows:
             message = vietnamese_notice(url, scope, json.loads(raw))
             with db:
@@ -219,8 +239,79 @@ def deliver_notices(db, channels, send):
             if send(message, name, channel):
                 with db:
                     db.execute("UPDATE notices SET sent=1 WHERE job=? AND channel=?", (uid, channel))
+                sent += 1
             else:
+                failed += 1
                 logging.warning("Gửi phân tích AI thất bại trên kênh %s", name)
+    return sent, failed
+
+
+class ConfigError(Exception):
+    """Configuration errors safe to display in cron logs."""
+
+
+def read_config():
+    try:
+        until = datetime.strptime(os.getenv("LEGAL_AI_UNTIL", "").strip(), "%Y-%m-%d").date()
+    except ValueError:
+        raise ConfigError("Thiếu hoặc sai LEGAL_AI_UNTIL. Đặt ngày dừng theo dạng YYYY-MM-DD.") from None
+    if datetime.now(VN_TZ).date() >= until:
+        raise ConfigError("Đã đến LEGAL_AI_UNTIL. Kiểm tra hạn mức trước khi gia hạn.")
+    path = os.getenv("LEGAL_AI_KEY_FILE", "").strip()
+    if not path:
+        raise ConfigError("Thiếu LEGAL_AI_KEY_FILE.")
+    secret = Path(path)
+    try:
+        if not secret.is_file():
+            raise ConfigError("Không tìm thấy tệp LEGAL_AI_KEY_FILE.")
+        if secret.stat().st_mode & 0o077:
+            raise ConfigError("Tệp LEGAL_AI_KEY_FILE cần quyền riêng tư (chmod 600).")
+        key = secret.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        raise ConfigError("Không đọc được LEGAL_AI_KEY_FILE.") from None
+    if not key:
+        raise ConfigError("Tệp LEGAL_AI_KEY_FILE trống.")
+    root = review_dir()
+    if root.exists() and (not root.is_dir() or root.stat().st_mode & 0o077):
+        raise ConfigError("Thư mục dữ liệu AI phải là thư mục riêng (chmod 700).")
+    return until, key
+
+
+def run_pending(channels, send, *, check_only=False) -> int:
+    """Process the shared queue after the digest, including retries from earlier runs."""
+    if os.getenv("LEGAL_AI_ENABLED") != "1":
+        print("AI disabled (LEGAL_AI_ENABLED is not 1).", flush=True)
+        return 1 if check_only else 0
+    try:
+        until, key = read_config()
+        mode = "WhatsApp" if publishing() else "private"
+        print(f"AI config OK: mode={mode} until={until} daily_limit={LIMIT}", flush=True)
+        if check_only:
+            return 0
+        stats = RunStats()
+        with closing(connect()) as db:
+            # The digest may run only four times a day. Process more than the old
+            # four-job batch, keeping the atomic per-day quota in process().
+            for _ in range(LIMIT):
+                if datetime.now(VN_TZ).date() >= until:
+                    raise ConfigError("Đã đến LEGAL_AI_UNTIL trong khi phân tích.")
+                if not process(db, key, stats=stats):
+                    break
+            if datetime.now(VN_TZ).date() >= until:
+                raise ConfigError("Đã đến LEGAL_AI_UNTIL trước khi gửi phân tích.")
+            sent, failed = deliver_notices(db, channels, send)
+            pending = db.execute("SELECT COUNT(*) FROM jobs WHERE status='pending'").fetchone()[0]
+        print(f"AI reviews: ready={stats.ready} errors={stats.errors} pending={pending} "
+              f"notices_sent={sent} notices_failed={failed}", flush=True)
+        if stats.quota_reached:
+            logging.warning("AI daily quota exhausted. Pending reviews remain queued.")
+        return int(bool(stats.errors or failed or stats.quota_reached))
+    except ConfigError as exc:
+        logging.error("AI configuration: %s", exc)
+    except Exception as exc:
+        # An exception can include sensitive request data.
+        logging.error("AI processing failed (%s)", type(exc).__name__)
+    return 1
 
 
 def reports(db, profiles):
@@ -248,21 +339,6 @@ if __name__ == "__main__":
         with closing(connect()) as db:
             for entry in reports(db, profiles):
                 print(json.dumps(entry, ensure_ascii=False))
-    elif os.getenv("LEGAL_AI_ENABLED") == "1":
-        # Require an explicit expiry for the reviewed credit period. Fail closed.
-        until = datetime.strptime(os.environ["LEGAL_AI_UNTIL"], "%Y-%m-%d").date()
-        if datetime.now(VN_TZ).date() >= until:
-            raise SystemExit("Review available credits before renewing LEGAL_AI_UNTIL")
-        secret = Path(os.environ["LEGAL_AI_KEY_FILE"])
-        if secret.stat().st_mode & 0o077:
-            raise SystemExit("Use chmod 600 on the worker key file")
-        key = secret.read_text().strip()
-        if not key:
-            raise SystemExit("Empty worker key file")
-        with closing(connect()) as db:
-            for _ in range(4):
-                if datetime.now(VN_TZ).date() >= until or not process(db, key):
-                    break
-            if publishing() and datetime.now(VN_TZ).date() < until:
-                from whatsapp_sender import CHANNELS, try_send
-                deliver_notices(db, CHANNELS, try_send)
+    else:
+        from whatsapp_sender import CHANNELS, try_send
+        raise SystemExit(run_pending(CHANNELS, try_send))

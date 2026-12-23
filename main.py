@@ -1,9 +1,12 @@
+import argparse
 import os
 import sys
 import subprocess
 from pathlib import Path
 import traceback
 
+import legal_ai
+import whatsapp_sender
 from crawlers.moj import APPRAISAL_DAYS, APPRAISAL_OUTPUT, APPRAISAL_URL, DEFAULT_PREFIXES as MOJ_PREFIXES
 from whatsapp_sender import resolve_window
 
@@ -108,15 +111,24 @@ def run_whatsapp_sender() -> int:
         return e.returncode
 
 
-def main():
+def main(*, check_ai=False) -> int:
+    if check_ai:
+        return legal_ai.run_pending(whatsapp_sender.CHANNELS, whatsapp_sender.try_send, check_only=True)
     if not run_crawlers():
         print("⚠️ Some sources failed. Continuing with the available feeds.")
     if not run_crawlers(appraisals_only=True):
         print("⚠️ MOJ appraisal refresh failed. Sending available feeds.")
-    return run_whatsapp_sender()
+    sender_code = run_whatsapp_sender()
+    # A partial delivery still qualifies the channels that received the original.
+    ai_code = legal_ai.run_pending(whatsapp_sender.CHANNELS, whatsapp_sender.try_send)
+    return sender_code or ai_code
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Crawl, send alerts, then process legal AI reviews.")
+    parser.add_argument("--check-ai", action="store_true",
+                        help="Validate local AI settings without crawling, API calls or messages")
+    args = parser.parse_args()
     # Record mixed feeds even if today's undated-time posts fail the topic filter.
     os.environ["LEGAL_CALENDAR_DISCOVERY"] = ".state/calendar_sources"
-    raise SystemExit(main())
+    raise SystemExit(main(check_ai=args.check_ai))
