@@ -140,6 +140,16 @@ class LegalAI(unittest.TestCase):
             ai.deliver_notices(self.db, {"main": "a"}, send)
         send.assert_not_called()
 
+    def test_mark_le_notice_only_on_ai_updates(self):
+        notice = "_Mark Le đã nhờ AI thực hiện sơ bộ phần đánh giá dưới đây._"
+        self.assertNotIn(notice, sender.article_text(ITEM))
+        for scope in ("listing", "attachment excerpt: draft.pdf"):
+            for result in (RESULT, dict(RESULT, impacts=[])):
+                with self.subTest(scope=scope, impacts=bool(result["impacts"])):
+                    message = ai.vietnamese_notice(ITEM["url"], scope, result)
+                    self.assertEqual(message.count(notice), 1)
+                    self.assertLess(message.index(notice), message.index("Tóm tắt"))
+
     def test_unknown_impact(self):
         text = ai.vietnamese_notice(ITEM["url"], "listing", dict(RESULT, impacts=[]))
         self.assertIn("Chưa đủ căn cứ", text)
