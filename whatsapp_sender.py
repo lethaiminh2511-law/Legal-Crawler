@@ -3,6 +3,7 @@ import json
 import requests
 import argparse
 import legal_ai
+import weekly_digest
 import logging
 import sqlite3
 from contextlib import closing
@@ -260,6 +261,7 @@ def send_article(item, name, channel):
     uid = queue_analysis(item)
     if not try_send(article_text(item), name, channel):
         return False
+    weekly_digest.record(item, uid, name, channel)
     legal_ai.register_delivery(uid, item.get("url"), channel)
     return True
 
