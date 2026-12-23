@@ -2,6 +2,7 @@ import os
 import json
 import requests
 import argparse
+import legal_ai
 import logging
 import sqlite3
 from contextlib import closing
@@ -188,6 +189,7 @@ def format_crawled_item(item: Dict) -> str:
     """
     Format một bài đã crawl thành message ngắn để gửi WhatsApp.
     """
+    legal_ai.enqueue(item)
     title = (item.get("title", "") or "").strip()
     source = (item.get("source", "") or "").strip()
     published_at = (item.get("published_at", "") or "").strip()
