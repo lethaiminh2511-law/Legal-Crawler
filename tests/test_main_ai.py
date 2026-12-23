@@ -74,9 +74,9 @@ class MainAITest(unittest.TestCase):
         self.analyze.assert_called_once()
         self.assertEqual([c.args[2] for c in self.send.call_args_list], ["one", "two", "one", "two", "one"])
 
-    def test_existing_queue_recovers_after_missing_expiry_is_fixed(self):
-        with patch.dict(os.environ, LEGAL_AI_UNTIL=""):
-            self.originals()
+    def test_existing_queue_runs_without_expiry(self):
+        os.environ.pop("LEGAL_AI_UNTIL")
+        self.originals()
         self.send.reset_mock()
         self.assertEqual(main.main(), 0)
         self.analyze.assert_called_once()
@@ -84,6 +84,7 @@ class MainAITest(unittest.TestCase):
         self.assertTrue(all("Phân tích sơ bộ" in c.args[0] for c in self.send.call_args_list))
 
     def test_daily_limit_is_shared_across_runs(self):
+        os.environ.pop("LEGAL_AI_UNTIL")
         self.originals(3)
         self.send.reset_mock()
         with patch.object(ai, "LIMIT", 2):
@@ -104,18 +105,29 @@ class MainAITest(unittest.TestCase):
         self.assertFalse((self.root / "review.db").exists())
         self.assertNotIn(self.key.read_text(), self.log.getvalue())
 
-    def test_missing_invalid_or_expired_date_does_not_stop_originals(self):
-        self.digest.side_effect = self.originals
-        for expiry in (None, "January", "2000-01-01"):
-            with self.subTest(expiry=expiry):
-                if expiry is None:
-                    os.environ.pop("LEGAL_AI_UNTIL")
+    def test_optional_expiry_works_in_check_and_regular_run(self):
+        for i, value in enumerate((None, "", "   ")):
+            with self.subTest(expiry=value):
+                if value is None:
+                    os.environ.pop("LEGAL_AI_UNTIL", None)
                 else:
-                    os.environ["LEGAL_AI_UNTIL"] = expiry
+                    os.environ["LEGAL_AI_UNTIL"] = value
+                self.assertEqual(main.main(check_ai=True), 0)
+                self.digest.side_effect = lambda: self.originals(i + 1)
+                self.assertEqual(main.main(), 0)
+                self.assertEqual(self.analyze.call_count, i + 1)
+        self.assertIn("until=none", self.log.getvalue())
+        self.assertEqual(sum("Phân tích sơ bộ" in c.args[0] for c in self.send.call_args_list), 6)
+
+    def test_invalid_or_expired_date_does_not_stop_originals(self):
+        self.digest.side_effect = self.originals
+        for expiry in ("January", "2000-01-01"):
+            with self.subTest(expiry=expiry):
+                os.environ["LEGAL_AI_UNTIL"] = expiry
                 with self.assertLogs(level="ERROR") as logs:
                     self.assertNotEqual(main.main(), 0)
                 self.assertIn("LEGAL_AI_UNTIL", str(logs.output))
-        self.assertEqual(self.send.call_count, 6)
+        self.assertEqual(self.send.call_count, 4)
         self.analyze.assert_not_called()
 
     def test_unsafe_key_and_api_errors_fail_without_exposing_secrets(self):

@@ -250,13 +250,18 @@ class ConfigError(Exception):
     """Configuration errors safe to display in cron logs."""
 
 
-def read_config():
-    try:
-        until = datetime.strptime(os.getenv("LEGAL_AI_UNTIL", "").strip(), "%Y-%m-%d").date()
-    except ValueError:
-        raise ConfigError("Thiếu hoặc sai LEGAL_AI_UNTIL. Đặt ngày dừng theo dạng YYYY-MM-DD.") from None
-    if datetime.now(VN_TZ).date() >= until:
+def check_expiry(until):
+    if until is not None and datetime.now(VN_TZ).date() >= until:
         raise ConfigError("Đã đến LEGAL_AI_UNTIL. Kiểm tra hạn mức trước khi gia hạn.")
+
+
+def read_config():
+    raw_until = os.getenv("LEGAL_AI_UNTIL", "").strip()
+    try:
+        until = datetime.strptime(raw_until, "%Y-%m-%d").date() if raw_until else None
+    except ValueError:
+        raise ConfigError("LEGAL_AI_UNTIL phải có dạng YYYY-MM-DD hoặc để trống.") from None
+    check_expiry(until)
     path = os.getenv("LEGAL_AI_KEY_FILE", "").strip()
     if not path:
         raise ConfigError("Thiếu LEGAL_AI_KEY_FILE.")
@@ -285,7 +290,7 @@ def run_pending(channels, send, *, check_only=False) -> int:
     try:
         until, key = read_config()
         mode = "WhatsApp" if publishing() else "private"
-        print(f"AI config OK: mode={mode} until={until} daily_limit={LIMIT}", flush=True)
+        print(f"AI config OK: mode={mode} until={until or 'none'} daily_limit={LIMIT}", flush=True)
         if check_only:
             return 0
         stats = RunStats()
@@ -293,12 +298,10 @@ def run_pending(channels, send, *, check_only=False) -> int:
             # The digest may run only four times a day. Process more than the old
             # four-job batch, keeping the atomic per-day quota in process().
             for _ in range(LIMIT):
-                if datetime.now(VN_TZ).date() >= until:
-                    raise ConfigError("Đã đến LEGAL_AI_UNTIL trong khi phân tích.")
+                check_expiry(until)
                 if not process(db, key, stats=stats):
                     break
-            if datetime.now(VN_TZ).date() >= until:
-                raise ConfigError("Đã đến LEGAL_AI_UNTIL trước khi gửi phân tích.")
+            check_expiry(until)
             sent, failed = deliver_notices(db, channels, send)
             pending = db.execute("SELECT COUNT(*) FROM jobs WHERE status='pending'").fetchone()[0]
         print(f"AI reviews: ready={stats.ready} errors={stats.errors} pending={pending} "

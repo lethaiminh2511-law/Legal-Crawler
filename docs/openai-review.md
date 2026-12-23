@@ -17,16 +17,19 @@ Bot không đọc lại toàn bộ hồ sơ, không rà soát tin đã bị lọ
 2. Triển khai nhánh đã duyệt vào /workspace/Legal-Crawler. Dùng môi trường Python
    hiện có với requests và python-dotenv. Chạy từ thư mục gốc trước khi bật.
    `python -m unittest discover -s tests`
-3. Đặt các biến sau trên máy chủ. Thay đường dẫn và ngày dừng theo hạn mức đã duyệt.
+3. Đặt các biến sau trên máy chủ. Thay đường dẫn bằng vị trí tệp khóa thực tế.
    Nếu dùng `.env`, giữ cấu hình riêng trên máy chủ, không đưa thay đổi này lên Git.
-   Ngày dừng là đầu ngày theo giờ Việt Nam. Ví dụ dưới dừng trước kỳ tiếp theo.
 
    ```dotenv
    LEGAL_AI_ENABLED=1
    LEGAL_AI_WHATSAPP=1
-   LEGAL_AI_UNTIL=2027-01-17
    LEGAL_AI_KEY_FILE=/run/secrets/legal-crawler-openai
    ```
+
+   `LEGAL_AI_UNTIL` là tùy chọn. Bỏ biến này hoặc để trống để AI chạy không có
+   ngày dừng (`until=none`). Hạn mức 20 lượt mỗi ngày vẫn áp dụng. Nếu muốn
+   tự dừng, đặt ngày theo dạng `YYYY-MM-DD`. Ví dụ, `LEGAL_AI_UNTIL=2027-01-01`
+   dừng AI từ 00:00 ngày 01/01/2027 theo giờ Việt Nam.
 
 4. Kiểm tra cục bộ từ thư mục gốc bằng chính tài khoản chạy lịch.
 
@@ -34,7 +37,7 @@ Bot không đọc lại toàn bộ hồ sơ, không rà soát tin đã bị lọ
    .venv/bin/python main.py --check-ai
    ```
 
-   Lệnh chỉ kiểm tra cấu hình, ngày dừng, quyền và khả năng đọc tệp khóa. Lệnh
+   Lệnh chỉ kiểm tra cấu hình, ngày dừng nếu có, quyền và khả năng đọc tệp khóa. Lệnh
    không quét nguồn, không gọi API, không gửi tin và không sửa hàng đợi. Cần thấy
    `AI config OK: mode=WhatsApp` nếu muốn gửi phân tích lên kênh. Chế độ `private`
    chỉ lưu kết quả tại máy chủ. Lệnh này không kiểm tra số dư hay hiệu lực khóa.
@@ -48,8 +51,8 @@ Bot không đọc lại toàn bộ hồ sơ, không rà soát tin đã bị lọ
 6. Dòng `AI reviews` cho biết số kết quả hợp lệ mới (`ready`), lỗi phân tích
    (`errors`), số bài còn chờ (`pending`) và số tin phân tích đã gửi hoặc lỗi
    (`notices_sent`, `notices_failed`). Lỗi cấu hình AI, lỗi phân tích hay lỗi gửi
-   phân tích trả mã khác 0. Lỗi gửi tin gốc vẫn được báo riêng. Nếu thiếu
-   `LEGAL_AI_UNTIL`, bot gửi tin gốc và báo lỗi trước khi gọi OpenAI.
+   phân tích trả mã khác 0. Lỗi gửi tin gốc vẫn được báo riêng. Nếu ngày dừng
+   đã đến hoặc sai định dạng, bot vẫn gửi tin gốc và bỏ qua bước AI.
 7. Dữ liệu nằm tại `~/.legal-crawler-ai/review.db` (thư mục 0700). Bot xóa bản
    ghi quá 30 ngày khi xử lý hàng đợi. Quản lý tệp và bản sao lưu riêng khi ngừng
    triển khai. Đặt `LEGAL_AI_ENABLED=0` để tắt AI trong các lần chạy tiếp theo.
