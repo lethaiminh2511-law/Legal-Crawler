@@ -137,7 +137,7 @@ def render(items, end, budget=DEFAULT_BUDGET):
     if not items:
         return header + "\n\nChưa ghi nhận tin mới trên kênh trong kỳ này."
     if any(item.get("analysis") for item in items):
-        header += "\n_Mark Le đã nhờ AI thực hiện sơ bộ phần đánh giá dưới đây._"
+        header += "\n" + legal_ai.AI_NOTICE
     groups = {}
     for story in items:
         summary = (story.get("analysis") or {}).get("summary") or story["summary"]

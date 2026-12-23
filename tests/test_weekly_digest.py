@@ -96,6 +96,7 @@ class WeeklyDigest(unittest.TestCase):
         with patch.object(legal_ai, "analyze", side_effect=AssertionError):
             self.run_at()
         text = self.send.call_args.args[0]
+        self.assertEqual(text.count(legal_ai.AI_NOTICE), 1)
         self.assertIn("Lĩnh vực 1 · Trí tuệ nhân tạo", text)
         self.assertIn("Lĩnh vực 2 · Sở hữu trí tuệ", text)
         self.assertEqual(text.count("\n\n1. *"), 2)
@@ -114,6 +115,7 @@ class WeeklyDigest(unittest.TestCase):
                     text = weekly.render(weekly.stories(self.db, "a", END), END)
                 self.assertIn(ARTICLE["summary_raw"], text)
                 self.assertNotIn(RESULT["summary"], text)
+                self.assertNotIn(legal_ai.AI_NOTICE, text)
                 self.assertIn("Chưa có đánh giá tác động", text)
 
     def test_bad_analysis_falls_back_to_source(self):
