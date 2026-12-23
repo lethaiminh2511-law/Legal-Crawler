@@ -136,8 +136,6 @@ def render(items, end, budget=DEFAULT_BUDGET):
     header = f"{HEADING}\n{start:%Hh %d/%m/%Y} – {end:%Hh %d/%m/%Y} · {len(items)} tin"
     if not items:
         return header + "\n\nChưa ghi nhận tin mới trên kênh trong kỳ này."
-    if any(item.get("analysis") for item in items):
-        header += "\n" + legal_ai.AI_NOTICE
     groups = {}
     for story in items:
         summary = (story.get("analysis") or {}).get("summary") or story["summary"]
