@@ -219,15 +219,15 @@ def vietnamese_notice(url, scope, result):
 
 
 def deliver_notices(db, channels, send):
-    sent = failed = 0
+    sent = failed = deferred = 0
     if not publishing():
-        return sent, failed
+        return sent, failed, deferred
     for name, channel in channels.items():
         now = int(time.time())
         rows = db.execute("""SELECT j.id,j.url,j.scope,j.result FROM notices n
-            JOIN jobs j ON j.id=n.job WHERE n.channel=? AND j.status='ready'
+            JOIN jobs j ON j.id=n.job WHERE n.channel=? AND j.status='ready' AND j.created>=?
             AND n.sent=0 AND n.attempts<3 AND n.due<=? ORDER BY n.rowid LIMIT ?""",
-            (channel, now, LIMIT)).fetchall()
+            (channel, now - 30*86400, now, LIMIT)).fetchall()
         for uid, url, scope, raw in rows:
             message = vietnamese_notice(url, scope, json.loads(raw))
             with db:
@@ -235,14 +235,22 @@ def deliver_notices(db, channels, send):
                     WHERE job=? AND channel=? AND sent=0 AND attempts<3 AND due<=?""",
                     (now+300, uid, channel, now)).rowcount:
                     continue
-            if send(message, name, channel):
+            outcome = send(message, name, channel)
+            if outcome is None:
+                # A session still starting did not accept the notice. Retain the
+                # cooldown, but don't consume one of the three delivery attempts.
+                with db:
+                    db.execute("""UPDATE notices SET attempts=attempts-1
+                        WHERE job=? AND channel=? AND sent=0 AND due=?""", (uid, channel, now+300))
+                deferred += 1
+            elif outcome:
                 with db:
                     db.execute("UPDATE notices SET sent=1 WHERE job=? AND channel=?", (uid, channel))
                 sent += 1
             else:
                 failed += 1
                 logging.warning("Gửi phân tích AI thất bại trên kênh %s", name)
-    return sent, failed
+    return sent, failed, deferred
 
 
 class ConfigError(Exception):
@@ -281,7 +289,7 @@ def read_config():
     return until, key
 
 
-def run_pending(channels, send, *, check_only=False) -> int:
+def run_pending(channels, send, *, check_only=False, cached_only=False) -> int:
     """Process the shared queue after the digest, including retries from earlier runs."""
     if os.getenv("LEGAL_AI_ENABLED") != "1":
         print("AI disabled (LEGAL_AI_ENABLED is not 1).", flush=True)
@@ -296,18 +304,18 @@ def run_pending(channels, send, *, check_only=False) -> int:
         with closing(connect()) as db:
             # The digest may run only four times a day. Process more than the old
             # four-job batch, keeping the atomic per-day quota in process().
-            for _ in range(LIMIT):
+            for _ in range(0 if cached_only else LIMIT):
                 check_expiry(until)
                 if not process(db, key, stats=stats):
                     break
             check_expiry(until)
-            sent, failed = deliver_notices(db, channels, send)
+            sent, failed, deferred = deliver_notices(db, channels, send)
             pending = db.execute("SELECT COUNT(*) FROM jobs WHERE status='pending'").fetchone()[0]
         print(f"AI reviews: ready={stats.ready} errors={stats.errors} pending={pending} "
-              f"notices_sent={sent} notices_failed={failed}", flush=True)
+              f"notices_sent={sent} notices_failed={failed} notices_deferred={deferred}", flush=True)
         if stats.quota_reached:
             logging.warning("AI daily quota exhausted. Pending reviews remain queued.")
-        return int(bool(stats.errors or failed or stats.quota_reached))
+        return int(bool(stats.errors or failed or deferred or stats.quota_reached))
     except ConfigError as exc:
         logging.error("AI configuration: %s", exc)
     except Exception as exc:
@@ -342,5 +350,5 @@ if __name__ == "__main__":
             for entry in reports(db, profiles):
                 print(json.dumps(entry, ensure_ascii=False))
     else:
-        from whatsapp_sender import CHANNELS, try_send
-        raise SystemExit(run_pending(CHANNELS, try_send))
+        from whatsapp_sender import CHANNELS, WhatsAppBatch
+        raise SystemExit(run_pending(CHANNELS, WhatsAppBatch().send))

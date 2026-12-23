@@ -69,6 +69,12 @@ cd /workspace/Legal-Crawler
 
 - Phiên cần ở trạng thái `WORKING`. Nếu thấy `SCAN_QR_CODE`, liên kết lại thiết bị
   trong WAHA. Kiểm tra cả hai kênh `main` và `test` có quyền `OWNER` hoặc `ADMIN`.
+- Khi WAHA trả `HTTP 422 session=STARTING`, bot kiểm tra trạng thái khoảng
+  3 giây một lần trong tối đa 30 giây cho mỗi đợt gửi. Nếu phiên chuyển sang
+  `WORKING`, bot kiểm tra lại hàng đợi rồi thử gửi lại một lần. Nếu phiên vẫn
+  chưa sẵn sàng, các tin còn lại được giữ để thử sau. Bot không tự khởi động
+  lại WAHA hoặc đăng xuất thiết bị. Nếu nhiều lần kiểm tra vẫn thấy `STARTING`,
+  xem log dịch vụ WAHA trên máy chủ để tìm nguyên nhân.
 - Với HTTP 401, kiểm tra khóa của tiến trình cron. Bot ưu tiên `WAHA_API_KEY`,
   sau đó là `WHATSAPP_API_KEY`, bỏ qua giá trị trống và bản băm `sha512:` của
   máy chủ. Giữ khóa gốc ngoài Git. Với HTTP 403, kiểm tra quyền gọi API và quyền
@@ -83,6 +89,23 @@ lưu tại `.state/date_alerts.sqlite3` trước khi gửi. Giữ nguyên thư m
 khi cập nhật. Cron `date_watch.py` mỗi 5 phút sẽ thử lại những kênh chưa xác nhận.
 Hồ sơ thẩm định vẫn dùng `moj_watch.py`. Nếu WAHA đã nhận tin nhưng mất phản hồi,
 lần thử lại có thể gây trùng.
+
+Khi phiên đã sẵn sàng, có thể chạy lệnh sau để **gửi thật** các tin đang chờ
+đã đến hạn trên cả hai kênh, kể cả tin từ các khung giờ trước.
+
+```bash
+.venv/bin/python main.py --retry-pending
+```
+
+Lệnh này bỏ qua quét nguồn và không gọi OpenAI. Bot dùng các hàng đợi đã lưu
+và chỉ gửi bản phân tích có sẵn cho kênh đã nhận tin gốc. Nếu còn lượt chưa
+đến hạn, đợi ít nhất 5 phút từ lần gửi lỗi rồi kiểm tra lại. Các bài chưa
+phân tích sẽ chờ lần chạy `main.py` thông thường.
+
+`ready=1` nghĩa là đã tạo một kết quả AI mới. `notices_sent=0` và
+`notices_failed=0` có thể xảy ra khi chưa kênh nào nhận được tin gốc.
+`notices_deferred` đếm các lượt gửi phân tích phải hoãn trong đợt này do WAHA
+chưa sẵn sàng. Các lượt đó không trừ vào giới hạn ba lần gửi phân tích.
 
 Với tin theo giờ bị lỗi **trước bản sửa**, kiểm tra lại tệp JSON và đối chiếu
 trên cả hai kênh. Bản cũ có thể chưa lưu lịch sử. Chỉ khi còn đúng dữ liệu của

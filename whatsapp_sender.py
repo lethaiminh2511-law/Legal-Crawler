@@ -7,7 +7,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
-from time import sleep
+from time import monotonic, sleep
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 from urllib.parse import quote
@@ -37,6 +37,8 @@ CHANNELS = {
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 APPRAISAL_HISTORY = Path(".state/moj_alerts.sqlite3")
 IDLE_BETWEEN_MESSAGES = 1
+STARTUP_WAIT_SECONDS = 30
+STARTUP_POLL_SECONDS = 3
 
 WINDOWS = {
     "morning": (time(22, 0), time(10, 0)),
@@ -70,6 +72,15 @@ def waha_result(response: requests.Response) -> dict:
     return payload
 
 
+def response_state(response):
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    state = payload.get("status") if isinstance(payload, dict) else None
+    return state if state in SESSION_STATES else None
+
+
 def waha_error(exc: Exception) -> str:
     # WAHA error bodies may echo the request, including credentials and message text.
     response = getattr(exc, "response", None)
@@ -88,12 +99,8 @@ def waha_error(exc: Exception) -> str:
         422: "check session status and request parameters",
         429: "rate limited",
     }.get(code, "check WAHA logs")
-    try:
-        payload = response.json()
-    except ValueError:
-        payload = None
-    state = payload.get("status") if isinstance(payload, dict) else None
-    detail = f" session={state}" if state in SESSION_STATES else ""
+    state = response_state(response)
+    detail = f" session={state}" if state else ""
     return f"HTTP {code}{detail} - {hint}"
 
 
@@ -144,13 +151,68 @@ def is_appraisal(item: Dict) -> bool:
     return is_appraisal_category(item.get("category_url"))
 
 
-def try_send(message: str, channel_type: str, channel_id: str) -> bool:
+def try_send(message: str, channel_type: str, channel_id: str) -> bool | None:
+    """Return None only for a confirmed rejection while the session is starting."""
     try:
         send_whatsapp_text(message, channel_id)
         return True
     except (requests.RequestException, ValueError) as exc:
+        response = getattr(exc, "response", None)
+        if response is not None and response.status_code == 422 and response_state(response) == "STARTING":
+            logging.warning("WhatsApp deferred for %s (HTTP 422 session=STARTING)", channel_type)
+            return None
         logging.warning("WhatsApp send failed for %s (%s)", channel_type, waha_error(exc))
         return False
+
+
+def wait_for_waha() -> bool:
+    path = f"{WAHA_API}/sessions/{quote(session_name(), safe='')}"
+    deadline = monotonic() + STARTUP_WAIT_SECONDS
+    for attempt in range(1 + STARTUP_WAIT_SECONDS // STARTUP_POLL_SECONDS):
+        if attempt:
+            sleep(min(STARTUP_POLL_SECONDS, max(0, deadline - monotonic())))
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        try:
+            response = requests.get(path, headers=waha_headers(), timeout=min(3, remaining),
+                                    allow_redirects=False)
+            state = waha_result(response).get("status")
+        except (requests.RequestException, ValueError) as exc:
+            logging.warning("WAHA session check failed (%s)", waha_error(exc))
+            return False
+        if state == "WORKING":
+            print("WAHA session=WORKING. Retrying the rejected message.", flush=True)
+            return True
+        if state != "STARTING":
+            logging.warning("WAHA session=%s. Check whatsapp_sender.py --check",
+                            state if state in SESSION_STATES else "UNKNOWN")
+            return False
+    logging.warning("WAHA still STARTING. Check whatsapp_sender.py --check and WAHA logs.")
+    return False
+
+
+@dataclass
+class WhatsAppBatch:
+    """Wait at most once per batch. A queue retry must recheck its row under lock."""
+    waited: bool = False
+    blocked: bool = False
+
+    def recover(self):
+        if not self.waited:
+            self.waited = True
+            if wait_for_waha():
+                return
+        self.blocked = True
+        logging.warning("WAHA unavailable. Deferring the remaining deliveries in this batch.")
+
+    def send(self, message, name, channel):
+        while not self.blocked:
+            sent = try_send(message, name, channel)
+            if sent is not None:
+                return sent
+            self.recover()
+        return None
 
 
 def load_crawled_items(folder: Path = Path(".")) -> List[Dict]:
@@ -335,10 +397,10 @@ def format_crawled_items(items: List[Dict]) -> List[str]:
 
 def send_article(item, name, channel):
     uid = queue_analysis(item)
-    if not try_send(article_text(item), name, channel):
-        return False
-    legal_ai.register_delivery(uid, item.get("url"), channel)
-    return True
+    sent = try_send(article_text(item), name, channel)
+    if sent:
+        legal_ai.register_delivery(uid, item.get("url"), channel)
+    return sent
 
 
 def matches_appraisal(item):
@@ -351,16 +413,21 @@ class DeliveryReport:
     failed: int = 0
     deferred: int = 0
 
-    def record(self, success: bool) -> bool:
+    def record(self, success: bool) -> None:
         if success:
             self.sent += 1
         else:
             self.failed += 1
-        return success
+
+    def exit_code(self):
+        print(f"WhatsApp deliveries: sent={self.sent} failed={self.failed} deferred={self.deferred}", flush=True)
+        return int(bool(self.failed or self.deferred))
 
 
-def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, *, retry_missing=False) -> DeliveryReport:
+def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, *,
+                          retry_missing=False, retry_only=False, batch=None) -> DeliveryReport:
     report = DeliveryReport()
+    batch = batch or WhatsAppBatch()
     if now.tzinfo is None:
         now = now.replace(tzinfo=VN_TZ)
     today = now.astimezone(VN_TZ).date()
@@ -381,29 +448,30 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, 
             )
         """)
         supplied = {canonicalize_url(item["url"]) for item in items if item.get("url")}
-        if retry_missing:
+        if retry_missing or retry_only:
             for url, payload in db.execute("SELECT url, payload FROM pending_items"):
                 item = json.loads(payload)
                 if url not in supplied and matches_appraisal(item):
                     by_url[url] = item
-        for channel_type, channel_id in CHANNELS.items():
-            # Save the first scan before any network calls. A failed delivery
-            # must still be pending if the next run is tomorrow.
+        # Persist both channels before sending. A queue-only retry must not
+        # initialize a new channel or create deliveries for it from old rows.
+        if not retry_only:
             with db:
-                first_scan = db.execute(
-                    "INSERT OR IGNORE INTO channels VALUES (?)", (channel_id,)
-                ).rowcount == 1
-                for url, item in by_url.items():
-                    posted = parse_published_at(item.get("published_at", ""))
-                    old = first_scan and posted and posted.date() < today and not file_topics(item)
-                    status = "baseline" if old else "pending"
-                    db.execute("INSERT OR IGNORE INTO alerts VALUES (?, ?, ?)", (channel_id, url, status))
-                    db.execute(
-                        "INSERT OR REPLACE INTO pending_items SELECT ?, ? WHERE EXISTS "
-                        "(SELECT 1 FROM alerts WHERE channel=? AND url=? AND status='pending')",
-                        (url, json.dumps(item, ensure_ascii=False), channel_id, url),
-                    )
-
+                for channel_id in CHANNELS.values():
+                    first_scan = db.execute(
+                        "INSERT OR IGNORE INTO channels VALUES (?)", (channel_id,)
+                    ).rowcount == 1
+                    for url, item in by_url.items():
+                        posted = parse_published_at(item.get("published_at", ""))
+                        old = first_scan and posted and posted.date() < today and not file_topics(item)
+                        status = "baseline" if old else "pending"
+                        db.execute("INSERT OR IGNORE INTO alerts VALUES (?, ?, ?)", (channel_id, url, status))
+                        db.execute(
+                            "INSERT OR REPLACE INTO pending_items SELECT ?, ? WHERE EXISTS "
+                            "(SELECT 1 FROM alerts WHERE channel=? AND url=? AND status='pending')",
+                            (url, json.dumps(item, ensure_ascii=False), channel_id, url),
+                        )
+        for channel_type, channel_id in CHANNELS.items():
             pending = db.execute(
                 "SELECT url FROM alerts WHERE channel = ? AND status = 'pending'", (channel_id,)
             ).fetchall()
@@ -412,18 +480,24 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, 
                     continue
                 # The digest and the five-minute poll may run together. Recheck
                 # under a write lock, released on success, failure or process exit.
-                with db:
-                    db.execute("BEGIN IMMEDIATE")
-                    if not db.execute(
-                        "SELECT 1 FROM alerts WHERE channel = ? AND url = ? AND status = 'pending'",
-                        (channel_id, url),
-                    ).fetchone():
-                        continue
-                    if not report.record(send_article(by_url[url], channel_type, channel_id)):
-                        logging.warning("Retry MOJ alert on next scan: %s", url)
-                        continue
-                    db.execute("UPDATE alerts SET status = 'sent' WHERE channel = ? AND url = ?", (channel_id, url))
-                sleep(IDLE_BETWEEN_MESSAGES)
+                while not batch.blocked:
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        if not db.execute(
+                            "SELECT 1 FROM alerts WHERE channel = ? AND url = ? AND status = 'pending'",
+                            (channel_id, url),
+                        ).fetchone():
+                            break
+                        sent = send_article(by_url[url], channel_type, channel_id)
+                        if sent:
+                            db.execute("UPDATE alerts SET status='sent' WHERE channel=? AND url=?", (channel_id, url))
+                    if sent is not None:
+                        report.record(sent)
+                        sleep(IDLE_BETWEEN_MESSAGES)
+                        break
+                    batch.recover()
+                if batch.blocked:
+                    report.deferred += 1
         with db:
             db.execute("DELETE FROM pending_items WHERE NOT EXISTS (SELECT 1 FROM alerts "
                        "WHERE alerts.url=pending_items.url AND status='pending')")
@@ -454,9 +528,11 @@ def delivery_key(item: dict) -> str:
     return "no-url:" + hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
-def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *, discovered=False) -> DeliveryReport:
+def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *,
+                         discovered=False, batch=None) -> DeliveryReport:
     """Only the scheduled digest can add regular timed news. Any poll can retry it."""
     report = DeliveryReport()
+    batch = batch or WhatsAppBatch()
     if now.tzinfo is None:
         now = now.replace(tzinfo=VN_TZ)
     today = now.astimezone(VN_TZ).date()
@@ -489,43 +565,60 @@ def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *, d
             due = db.execute("SELECT doc FROM deliveries WHERE channel=? AND payload IS NOT NULL "
                              "AND retry_after<=? ORDER BY rowid", (channel, now.timestamp())).fetchall()
             for (doc,) in due:
-                with db:
-                    db.execute("BEGIN IMMEDIATE")
-                    row = db.execute("SELECT payload FROM deliveries WHERE channel=? AND doc=? AND retry_after<=?",
-                                     (channel, doc, now.timestamp())).fetchone()
-                    if not row or not row[0]:
-                        continue
-                    item = json.loads(row[0])
-                    if not matches_feed_topic(item):
-                        db.execute("DELETE FROM deliveries WHERE channel=? AND doc=?", (channel, doc))
-                        continue
-                    if report.record(send_article(item, name, channel)):
-                        db.execute("UPDATE deliveries SET payload=NULL WHERE channel=? AND doc=?", (channel, doc))
-                    else:
-                        db.execute("UPDATE deliveries SET retry_after=? WHERE channel=? AND doc=?",
-                                   (int(now.timestamp()) + 240, channel, doc))
-                sleep(IDLE_BETWEEN_MESSAGES)
+                while not batch.blocked:
+                    with db:
+                        db.execute("BEGIN IMMEDIATE")
+                        row = db.execute("SELECT payload FROM deliveries WHERE channel=? AND doc=? AND retry_after<=?",
+                                         (channel, doc, now.timestamp())).fetchone()
+                        if not row or not row[0]:
+                            break
+                        item = json.loads(row[0])
+                        if not matches_feed_topic(item):
+                            db.execute("DELETE FROM deliveries WHERE channel=? AND doc=?", (channel, doc))
+                            break
+                        sent = send_article(item, name, channel)
+                        if sent:
+                            db.execute("UPDATE deliveries SET payload=NULL WHERE channel=? AND doc=?", (channel, doc))
+                        elif sent is False:
+                            db.execute("UPDATE deliveries SET retry_after=? WHERE channel=? AND doc=?",
+                                       (int(now.timestamp()) + 240, channel, doc))
+                    if sent is not None:
+                        report.record(sent)
+                        sleep(IDLE_BETWEEN_MESSAGES)
+                        break
+                    batch.recover()
+                if batch.blocked:
+                    with db:
+                        report.deferred += db.execute(
+                            "UPDATE deliveries SET retry_after=? WHERE channel=? AND doc=? "
+                            "AND payload IS NOT NULL AND retry_after<=?",
+                            (int(now.timestamp()) + 240, channel, doc, now.timestamp()),
+                        ).rowcount
     return report
 
 
 def send_crawled_info_to_whatsapp(
-    items: List[Dict], *, history_path: Path = APPRAISAL_HISTORY, now: Optional[datetime] = None
+    items: List[Dict], *, history_path: Path = APPRAISAL_HISTORY, now: Optional[datetime] = None,
+    retry_only=False, batch=None,
 ) -> DeliveryReport:
     now = now or datetime.now(VN_TZ)
     report = DeliveryReport()
+    batch = batch or WhatsAppBatch()
     appraisals = [item for item in items if is_appraisal(item)]
-    if appraisals or Path(APPRAISAL_OUTPUT).is_file():
-        report = send_appraisal_alerts(appraisals, history_path, now)
+    if retry_only and items:
+        raise ValueError("Queue-only recovery cannot take new articles")
+    if appraisals or (history_path.is_file() if retry_only else Path(APPRAISAL_OUTPUT).is_file()):
+        report = send_appraisal_alerts(appraisals, history_path, now, retry_only=retry_only, batch=batch)
     others = [item for item in items if not is_appraisal(item)]
     if others or history_path.with_name("date_alerts.sqlite3").exists():
-        queued = send_calendar_alerts(others, history_path.parent, now)
+        queued = send_calendar_alerts(others, history_path.parent, now, batch=batch)
         report.sent += queued.sent
         report.failed += queued.failed
         report.deferred += queued.deferred
-    if not items and not (report.sent or report.failed or report.deferred):
+    if not retry_only and not items and not (report.sent or report.failed or report.deferred):
         for name, channel in CHANNELS.items():
             if name != "main":
-                report.record(try_send("Không có thông tin mới được crawl.", name, channel))
+                report.record(bool(batch.send("Không có thông tin mới được crawl.", name, channel)))
     return report
 
 
@@ -558,8 +651,7 @@ def main(argv=None) -> int:
     print(f"Selected {len(crawled_items)} item(s) for {selected_window} WhatsApp window.", flush=True)
 
     report = send_crawled_info_to_whatsapp(crawled_items, now=now)
-    print(f"WhatsApp deliveries: sent={report.sent} failed={report.failed} deferred={report.deferred}", flush=True)
-    return 1 if report.failed or report.deferred else 0
+    return report.exit_code()
 
 
 if __name__ == "__main__":

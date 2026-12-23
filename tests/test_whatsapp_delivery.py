@@ -80,11 +80,101 @@ class WhatsAppDeliveryTest(unittest.TestCase):
         self.assertEqual([c.kwargs["json"]["chatId"] for c in self.post.call_args_list],
                          ["a@newsletter", "b@newsletter", "b@newsletter"])
 
+    def test_starting_waits_outside_sqlite_then_retries_only_the_rejected_post(self):
+        self.post.side_effect = [response(422, status="STARTING"), response(id="a"), response(id="b")]
+        states = iter(["STARTING", "WORKING"])
+
+        def probe(url, **options):
+            self.assertTrue(url.endswith("/sessions/demo%20session"))
+            self.assertFalse(options["allow_redirects"])
+            with closing(sqlite3.connect(self.history.parent / "date_alerts.sqlite3", timeout=0)) as db:
+                db.execute("BEGIN IMMEDIATE")
+                self.assertEqual(db.execute("SELECT COUNT(payload) FROM deliveries").fetchone()[0], 2)
+            return response(status=next(states))
+
+        self.get.side_effect = probe
+        with patch.dict(os.environ, SESSION_NAME="demo session"), patch.object(
+                sender.legal_ai, "register_delivery") as register:
+            report = self.digest(ARTICLES[:1])
+        self.assertEqual((report.sent, report.failed, report.deferred), (2, 0, 0))
+        self.assertEqual(register.call_count, 2)
+        self.assertEqual(self.get.call_count, 2)
+        self.assertEqual(self.post.call_args_list[0], self.post.call_args_list[1])
+        self.digest(ARTICLES[:1])
+        self.assertEqual(self.post.call_count, 3)
+
+    def test_starting_stays_bounded_and_defers_entire_batch_until_next_scan(self):
+        self.post.return_value = response(422, status="STARTING")
+        self.get.return_value = response(status="STARTING")
+        report = self.digest(ARTICLES)
+        self.assertEqual((report.sent, report.failed, report.deferred), (0, 0, 6))
+        self.assertEqual(self.post.call_count, 1)
+        self.assertTrue(1 <= self.get.call_count <= 11)
+        self.post.return_value = response(id="recovered")
+        self.assertEqual(self.digest([], NOW + timedelta(minutes=1)).deferred, 6)
+        recovered = sender.send_calendar_alerts([], self.history.parent, NOW + timedelta(minutes=5), discovered=True)
+        self.assertEqual(recovered.sent, 6)
+        self.assertEqual(self.post.call_count, 7)
+
+    def test_does_not_repost_after_qr_status_or_an_unconfirmed_post(self):
+        for failure in [response(status="SCAN_QR_CODE"), response(401), requests.Timeout()]:
+            with self.subTest(failure=failure):
+                self.post.return_value = response(422, status="STARTING")
+                self.get.side_effect = [failure]
+                report = self.digest([dict(ARTICLES[0], url=f"https://example.org/{self.post.call_count}")])
+                self.assertEqual(report.sent, 0)
+                self.assertEqual(self.get.call_count, 1)
+                self.get.reset_mock()
+        self.assertEqual(self.post.call_count, 3)
+        self.post.side_effect = [requests.Timeout(), response(422, status="WORKING")]
+        self.assertEqual(self.digest(ARTICLES[1:2]).failed, 2)
+        self.get.assert_not_called()
+
+    def test_rechecks_row_after_another_worker_recovers_during_wait(self):
+        self.post.side_effect = [response(422, status="STARTING"), response(id="b")]
+
+        def recover(*args, **kwargs):
+            with closing(sqlite3.connect(self.history.parent / "date_alerts.sqlite3", timeout=0)) as db, db:
+                db.execute("UPDATE deliveries SET payload=NULL WHERE channel='a@newsletter'")
+            return response(status="WORKING")
+
+        self.get.side_effect = recover
+        report = self.digest(ARTICLES[:1])
+        self.assertEqual((report.sent, report.failed, report.deferred), (1, 0, 0))
+        self.assertEqual([c.kwargs["json"]["chatId"] for c in self.post.call_args_list],
+                         ["a@newsletter", "b@newsletter"])
+
+    def test_second_starting_rejection_stops_and_keeps_moj_and_regular_queues(self):
+        from crawlers.moj import APPRAISAL_URL
+
+        self.post.return_value = response(422, status="STARTING")
+        self.get.return_value = response(status="WORKING")
+        appraisal = dict(ARTICLES[0], category_url=APPRAISAL_URL, title="Nghị định về cạnh tranh")
+        report = self.digest([appraisal, ARTICLES[1]])
+        self.assertEqual((report.sent, report.failed, report.deferred), (0, 0, 4))
+        self.assertEqual(self.post.call_count, 2)
+        self.assertEqual(self.get.call_count, 1)
+        self.post.return_value = response(id="ok")
+        self.assertEqual(sender.send_appraisal_alerts([], self.history, NOW, retry_missing=True).sent, 2)
+        self.assertEqual(self.digest([], NOW + timedelta(minutes=5)).sent, 2)
+
     def test_no_url_articles_are_distinct_and_deduplicated(self):
         rows = [dict(a, url="") for a in ARTICLES]
         self.digest(rows)
         self.digest(rows)
         self.assertEqual(self.post.call_count, 6)
+
+    def test_retry_only_does_not_subscribe_new_channels_to_past_appraisals(self):
+        from crawlers.moj import APPRAISAL_URL
+
+        appraisal = dict(ARTICLES[0], category_url=APPRAISAL_URL, title="Nghị định về cạnh tranh")
+        self.post.side_effect = [response(503), response(id="ok")]
+        with patch.object(sender, "CHANNELS", {"main": "a@newsletter"}):
+            self.assertEqual(self.digest([appraisal]).failed, 1)
+        recovered = sender.send_crawled_info_to_whatsapp([], history_path=self.history, now=NOW, retry_only=True)
+        self.assertEqual(recovered.sent, 1)
+        self.assertEqual([c.kwargs["json"]["chatId"] for c in self.post.call_args_list],
+                         ["a@newsletter", "a@newsletter"])
 
     def test_watcher_does_not_enqueue_timed_news_before_digest(self):
         sender.send_calendar_alerts(ARTICLES, self.history.parent, NOW, discovered=True)

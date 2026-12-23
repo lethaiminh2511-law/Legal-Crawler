@@ -1,8 +1,9 @@
 import io
 import os
+import sqlite3
 import tempfile
 import unittest
-from contextlib import closing, redirect_stdout
+from contextlib import chdir, closing, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -73,6 +74,68 @@ class MainAITest(unittest.TestCase):
         self.assertEqual(main.main(), 0)
         self.analyze.assert_called_once()
         self.assertEqual([c.args[2] for c in self.send.call_args_list], ["one", "two", "one", "two", "one"])
+
+    def test_starting_defers_ai_without_consuming_attempts_and_retry_uses_cache(self):
+        self.digest.side_effect = self.originals
+        self.send.side_effect = [True, True, None, True, True]
+        with patch.object(sender, "wait_for_waha", return_value=False) as wait:
+            self.assertEqual(main.main(), 1)
+        wait.assert_called_once()
+        self.assertEqual(self.send.call_count, 3)
+        self.assertIn("notices_deferred=2", self.log.getvalue())
+        with closing(ai.connect()) as db, db:
+            self.assertEqual(db.execute("SELECT attempts,sent FROM notices").fetchall(), [(0, 0), (0, 0)])
+            db.execute("UPDATE notices SET due=0")
+        with chdir(self.root):
+            self.assertEqual(main.main(retry_pending=True), 0)
+        self.assertEqual(self.send.call_count, 5)
+        self.analyze.assert_called_once()
+        self.digest.assert_called_once()
+
+    def test_retry_pending_only_delivers_due_originals_and_prepared_notices(self):
+        from crawlers.moj import APPRAISAL_URL
+        item = dict(title="Nghị định về cạnh tranh", url="https://example.org/one")
+        appraisal = dict(item, category_url=APPRAISAL_URL, url="https://moj.gov.vn/two")
+        with chdir(self.root), patch.object(sender, "sleep"):
+            self.send.return_value = False
+            report = sender.send_crawled_info_to_whatsapp([appraisal, item])
+            self.assertEqual(report.failed, 4)
+            self.assertEqual(main.main(), 0)
+            self.assertEqual(self.analyze.call_count, 2)
+            self.assertEqual(self.send.call_count, 4)
+            self.assertIn("notices_sent=0", self.log.getvalue())
+            self.send.reset_mock()
+            self.send.return_value = True
+            self.crawlers.reset_mock()
+            self.digest.reset_mock()
+            self.analyze.reset_mock()
+            ai.enqueue(dict(item, url="https://example.org/wait-for-normal-digest"))
+            with closing(sqlite3.connect(".state/date_alerts.sqlite3")) as db, db:
+                db.execute("UPDATE deliveries SET retry_after=0 WHERE channel='one'")
+            with patch.object(sender, "load_crawled_items", side_effect=AssertionError):
+                self.assertEqual(main.main(retry_pending=True), 1)  # one channel still cooling down
+            self.assertEqual(self.send.call_count, 6)
+            self.assertEqual([c.args[2] for c in self.send.call_args_list[3:]], ["one", "one", "two"])
+            with closing(sqlite3.connect(".state/date_alerts.sqlite3")) as db, db:
+                db.execute("UPDATE deliveries SET retry_after=0")
+            self.assertEqual(main.main(retry_pending=True), 0)
+            self.assertEqual(main.main(retry_pending=True), 0)
+            self.assertEqual(self.send.call_count, 8)
+            self.assertEqual([c.args[2] for c in self.send.call_args_list[6:]], ["two", "two"])
+            self.crawlers.assert_not_called()
+            self.digest.assert_not_called()
+            self.analyze.assert_not_called()
+
+    def test_ai_post_retries_once_on_startup_then_stops(self):
+        self.originals()
+        self.send.reset_mock()
+        self.send.side_effect = [None, True, True]
+        with patch.object(sender, "wait_for_waha", return_value=True) as wait:
+            self.assertEqual(main.main(), 0)
+        wait.assert_called_once()
+        self.assertEqual(self.send.call_args_list[0], self.send.call_args_list[1])
+        self.assertEqual(self.send.call_count, 3)
+        self.analyze.assert_called_once()
 
     def test_existing_queue_runs_without_expiry(self):
         os.environ.pop("LEGAL_AI_UNTIL")
