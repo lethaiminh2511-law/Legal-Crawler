@@ -23,7 +23,9 @@ dự thảo và quy định đã ban hành. Không suy diễn hiệu lực, đi�
 tên khách hàng. Chỉ phân tích phần đã đọc. Trích nguyên văn một đoạn liên tục từ nguồn
 làm căn cứ cho tóm tắt. Với từng vai trò chịu tác động, ghi mức direct hoặc possible,
 giải thích lý do và trích nguyên văn căn cứ riêng. Nếu thiếu căn cứ để xác định đối tượng,
-để impacts rỗng. Chỉ dùng mã vai trò được phép."""
+để impacts rỗng. Chỉ dùng mã vai trò được phép. Viết toàn bộ phần tóm tắt và lý do bằng tiếng Việt
+ngắn gọn, dễ hiểu. Nêu tên hoặc chủ đề văn bản trong câu đầu. Không chèn đường dẫn,
+thông tin liên hệ, tên khách hàng hoặc mã nội bộ vào hai phần này."""
 ROLES = ["ad_provider", "advertiser", "social_platform", "marketplace", "seller",
          "streaming", "cloud", "ai_provider", "data_controller", "data_processor",
          "telecom", "payment", "other"]
@@ -46,9 +48,14 @@ def connect():
         raise PermissionError("AI directory must be private (0700)")
     db = sqlite3.connect(root / "review.db", timeout=0.25)
     db.executescript("""
+        PRAGMA foreign_keys=ON;
         CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, url TEXT, scope TEXT,
             body TEXT, status TEXT DEFAULT 'pending', due INTEGER DEFAULT 0,
             attempts INTEGER DEFAULT 0, result TEXT, created INTEGER DEFAULT (CAST(strftime('%s','now') AS INTEGER)));
+        CREATE TABLE IF NOT EXISTS notices(
+            job TEXT REFERENCES jobs(id) ON DELETE CASCADE, channel TEXT,
+            sent INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0,
+            PRIMARY KEY(job,channel));
         CREATE TABLE IF NOT EXISTS quota(day TEXT PRIMARY KEY, used INTEGER);
     """)
     return db
@@ -76,6 +83,7 @@ def enqueue(item, excerpt=None):
         with closing(connect()) as db, db:
             db.execute("INSERT OR IGNORE INTO jobs(id,url,scope,body) VALUES (?,?,?,?)",
                        (key, url, scope, body))
+        return key
     except Exception as exc:
         logging.warning("AI queue unavailable (%s), continuing alert", type(exc).__name__)
 
@@ -139,6 +147,81 @@ def process(db, key):
     return not stop
 
 
+ROLE_NAMES = {
+    "ad_provider": "Nhà cung cấp dịch vụ quảng cáo", "advertiser": "Người quảng cáo",
+    "social_platform": "Nền tảng mạng xã hội", "marketplace": "Sàn thương mại điện tử",
+    "seller": "Người bán", "streaming": "Dịch vụ phát nội dung trực tuyến",
+    "cloud": "Nhà cung cấp dịch vụ điện toán đám mây", "ai_provider": "Nhà cung cấp trí tuệ nhân tạo",
+    "data_controller": "Bên kiểm soát dữ liệu", "data_processor": "Bên xử lý dữ liệu",
+    "telecom": "Doanh nghiệp viễn thông", "payment": "Đơn vị cung ứng dịch vụ thanh toán",
+    "other": "Đối tượng khác",
+}
+LEVEL_NAMES = {"direct": "Trực tiếp", "possible": "Có thể bị ảnh hưởng"}
+
+
+def publishing():
+    return os.getenv("LEGAL_AI_ENABLED") == "1" and os.getenv("LEGAL_AI_WHATSAPP") == "1"
+
+
+def register_delivery(uid, url, channel):
+    if not uid or not publishing():
+        return
+    try:
+        with closing(connect()) as db, db:
+            db.execute("""INSERT OR IGNORE INTO notices(job,channel)
+                SELECT id,? FROM jobs WHERE id=? AND url=?""", (channel, uid, url))
+    except (OSError, sqlite3.Error) as exc:
+        logging.warning("Không thể lưu kênh nhận phân tích (%s)", type(exc).__name__)
+
+
+def short(value, limit):
+    value = " ".join(value.split())
+    return value if len(value) <= limit else value[:limit-1].rsplit(" ", 1)[0] + "…"
+
+
+def vietnamese_notice(url, scope, result):
+    source = "trích đoạn tệp đính kèm" if scope.startswith("attachment") else "tiêu đề và mô tả hiện có"
+    if scope.endswith("(truncated)"):
+        source += " (đã rút gọn)"
+    lines = ["🤖 *Phân tích sơ bộ bằng AI*", "📝 *Tóm tắt*\n" + short(result["summary"], 750)]
+    impacts = result["impacts"]
+    if impacts:
+        points = []
+        for item in sorted(impacts, key=lambda i: i["level"] != "direct")[:4]:
+            points.append(f'• {ROLE_NAMES[item["role"]]} ({LEVEL_NAMES[item["level"]]}) — '
+                          + short(item["reason"], 300))
+        if len(impacts) > 4:
+            points.append(f"… và {len(impacts)-4} tác động khác.")
+        lines.append("🎯 *Tác động dự kiến*\n" + "\n".join(points))
+    else:
+        lines.append("🎯 Chưa đủ căn cứ xác định đối tượng chịu tác động.")
+    lines.extend([f"📄 Phạm vi đọc: {source}.", "🔗 *Xem nguồn để đối chiếu*\n" + url])
+    return "\n\n".join(lines)
+
+
+def deliver_notices(db, channels, send):
+    if not publishing():
+        return
+    for name, channel in channels.items():
+        now = int(time.time())
+        rows = db.execute("""SELECT j.id,j.url,j.scope,j.result FROM notices n
+            JOIN jobs j ON j.id=n.job WHERE n.channel=? AND j.status='ready'
+            AND n.sent=0 AND n.attempts<3 AND n.due<=? ORDER BY n.rowid LIMIT 8""",
+            (channel, now)).fetchall()
+        for uid, url, scope, raw in rows:
+            message = vietnamese_notice(url, scope, json.loads(raw))
+            with db:
+                if not db.execute("""UPDATE notices SET attempts=attempts+1,due=?
+                    WHERE job=? AND channel=? AND sent=0 AND attempts<3 AND due<=?""",
+                    (now+300, uid, channel, now)).rowcount:
+                    continue
+            if send(message, name, channel):
+                with db:
+                    db.execute("UPDATE notices SET sent=1 WHERE job=? AND channel=?", (uid, channel))
+            else:
+                logging.warning("Gửi phân tích AI thất bại trên kênh %s", name)
+
+
 def reports(db, profiles):
     for url, scope, status, raw, body in db.execute(
             "SELECT url,scope,status,result,body FROM jobs ORDER BY rowid DESC"):
@@ -179,3 +262,6 @@ if __name__ == "__main__":
             for _ in range(4):
                 if datetime.now(VN_TZ).date() >= until or not process(db, key):
                     break
+            if publishing() and datetime.now(VN_TZ).date() < until:
+                from whatsapp_sender import CHANNELS, try_send
+                deliver_notices(db, CHANNELS, try_send)

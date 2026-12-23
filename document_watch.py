@@ -48,7 +48,7 @@ def read_one(row, progress):
     if not file_topics(article):
         raise ValueError("Invalid attachment match")
     if result.get('excerpt'):
-        legal_ai.enqueue(article, result['excerpt'])
+        article["_ai_excerpt_id"] = legal_ai.enqueue(article, result['excerpt'])
     return article
 
 

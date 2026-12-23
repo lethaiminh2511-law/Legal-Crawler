@@ -189,7 +189,15 @@ def format_crawled_item(item: Dict) -> str:
     """
     Format một bài đã crawl thành message ngắn để gửi WhatsApp.
     """
-    legal_ai.enqueue(item)
+    queue_analysis(item)
+    return article_text(item)
+
+
+def queue_analysis(item):
+    return item.get("_ai_excerpt_id") or legal_ai.enqueue(item)
+
+
+def article_text(item):
     title = (item.get("title", "") or "").strip()
     source = (item.get("source", "") or "").strip()
     published_at = (item.get("published_at", "") or "").strip()
@@ -246,6 +254,14 @@ def format_crawled_items(items: List[Dict]) -> List[str]:
         return []
 
     return [format_crawled_item(item) for item in items]
+
+
+def send_article(item, name, channel):
+    uid = queue_analysis(item)
+    if not try_send(article_text(item), name, channel):
+        return False
+    legal_ai.register_delivery(uid, item.get("url"), channel)
+    return True
 
 
 def matches_appraisal(item):
@@ -311,7 +327,7 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, 
                         (channel_id, url),
                     ).fetchone():
                         continue
-                    if not try_send(format_crawled_item(by_url[url]), channel_type, channel_id):
+                    if not send_article(by_url[url], channel_type, channel_id):
                         logging.warning("Retry MOJ alert on next scan: %s", url)
                         continue
                     db.execute("UPDATE alerts SET status = 'sent' WHERE channel = ? AND url = ?", (channel_id, url))
@@ -373,7 +389,7 @@ def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *, d
                     if not matches_feed_topic(item):
                         db.execute("DELETE FROM deliveries WHERE channel=? AND doc=?", (channel, doc))
                         continue
-                    if try_send(format_crawled_item(item), name, channel):
+                    if send_article(item, name, channel):
                         db.execute("UPDATE deliveries SET payload=NULL WHERE channel=? AND doc=?", (channel, doc))
                     else:
                         db.execute("UPDATE deliveries SET retry_after=? WHERE channel=? AND doc=?",
@@ -391,14 +407,14 @@ def send_crawled_info_to_whatsapp(
     calendar = [item for item in others if uses_delivery_history(item)]
     if calendar or history_path.with_name("date_alerts.sqlite3").exists():
         send_calendar_alerts(calendar, history_path.parent, now or datetime.now(VN_TZ))
-    messages = format_crawled_items([
+    articles = [
         item for item in others if not uses_delivery_history(item) and matches_feed_topic(item)
-    ])
+    ]
 
     for channel_type, channel_id in CHANNELS.items():
-        if messages:
-            for message in messages:
-                try_send(message, channel_type, channel_id)
+        if articles:
+            for article in articles:
+                send_article(article, channel_type, channel_id)
                 sleep(IDLE_BETWEEN_MESSAGES)
         elif not items and channel_type != "main":
             try_send("Không có thông tin mới được crawl.", channel_type, channel_id)

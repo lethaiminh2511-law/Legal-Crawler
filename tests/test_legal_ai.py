@@ -86,3 +86,60 @@ class LegalAI(unittest.TestCase):
         report, = ai.reports(self.db, {})
         self.assertIn("draft.docx", report["scope"])
         self.assertEqual(report["status"], "ready")
+
+    @patch.dict(os.environ, LEGAL_AI_WHATSAPP="1")
+    def test_followup_only_after_delivery_and_ready(self):
+        channels = {"main": "a", "test": "b"}
+        with patch.object(sender, "try_send", side_effect=[True, False, True]):
+            for name, channel in [*channels.items(), ("main", "a")]:
+                sender.send_article(ITEM, name, channel)
+        send = Mock(return_value=True)
+        ai.deliver_notices(self.db, channels, send)
+        send.assert_not_called()
+        ai.process(self.db, "mock")
+        for _ in range(2):
+            ai.deliver_notices(self.db, channels, send)
+        send.assert_called_once()
+        message, name, channel = send.call_args.args
+        self.assertEqual((name, channel), ("main", "a"))
+        for text in ("Nhà cung cấp dịch vụ quảng cáo", "Trực tiếp", RESULT["summary"], ITEM["url"]):
+            self.assertIn(text, message)
+        for text in ("ad_provider", "direct", QUOTE):
+            self.assertNotIn(text, message)
+        self.assertEqual(set(ai.ROLES), set(ai.ROLE_NAMES))
+
+    @patch.dict(os.environ, LEGAL_AI_WHATSAPP="1")
+    def test_file_retry_per_channel(self):
+        item = dict(ITEM, attachment_match={"file": "a.docx"})
+        item["_ai_excerpt_id"] = ai.enqueue(item, QUOTE)
+        channels = {"main": "a", "test": "b"}
+        with patch.object(sender, "try_send", return_value=True):
+            for name, channel in channels.items():
+                sender.send_article(item, name, channel)
+        ai.process(self.db, "mock")
+        self.assertFalse(ai.process(self.db, "mock"))
+        send = Mock(side_effect=[False, True, True])
+        ai.deliver_notices(self.db, channels, send)
+        ai.deliver_notices(self.db, channels, send)
+        self.assertEqual(send.call_count, 2)
+        with self.db:
+            self.db.execute("UPDATE notices SET due=0")
+        ai.deliver_notices(self.db, channels, send)
+        self.assertEqual([c.args[2] for c in send.call_args_list], ["a", "b", "a"])
+        self.assertIn("trích đoạn tệp đính kèm", send.call_args.args[0])
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_private_only_and_failed_evidence(self):
+        send = Mock()
+        with patch.dict(os.environ, LEGAL_AI_WHATSAPP="0"), patch.object(sender, "try_send", return_value=True):
+            sender.send_article(ITEM, "main", "a")
+            ai.process(self.db, "mock")
+        with patch.dict(os.environ, LEGAL_AI_WHATSAPP="1"), patch.object(sender, "try_send", return_value=True):
+            sender.send_article(dict(ITEM, summary_raw="Thiếu căn cứ"), "main", "a")
+            ai.process(self.db, "mock")
+            ai.deliver_notices(self.db, {"main": "a"}, send)
+        send.assert_not_called()
+
+    def test_unknown_impact(self):
+        text = ai.vietnamese_notice(ITEM["url"], "listing", dict(RESULT, impacts=[]))
+        self.assertIn("Chưa đủ căn cứ", text)

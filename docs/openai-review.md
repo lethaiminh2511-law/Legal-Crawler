@@ -1,11 +1,10 @@
-# Phân tích nội bộ bằng OpenAI
+# Phân tích bằng OpenAI và gửi kết quả lên WhatsApp
 
 Mặc định tắt. Sau khi triển khai, tin WhatsApp vẫn theo bộ lọc, lịch và nội dung cũ.
 Khi bật, worker đọc tiêu đề và summary_raw của tin được định dạng, hoặc trích đoạn
 quanh từ khóa trong tệp khớp đầu tiên mà document_watch đã đọc. Tối đa 16.000 byte
-cho mỗi đầu vào. OCR có thể chỉ cung cấp một trang. Tin và trích đoạn được xử lý riêng.
-Bot không đọc lại toàn bộ hồ sơ, không rà soát tin đã bị lọc, không gửi đánh giá cho
-khách hàng hay lên WhatsApp. Chỉ bật trên nguồn công khai được phép xử lý qua OpenAI.
+cho mỗi đầu vào. OCR có thể chỉ cung cấp một trang. Tin có trích đoạn dùng trích đoạn đó kèm tiêu đề.
+Bot không đọc lại toàn bộ hồ sơ, không rà soát tin đã bị lọc, không đưa hồ sơ khách hàng lên WhatsApp. Chỉ bật trên nguồn công khai được phép xử lý qua OpenAI.
 
 ## Triển khai trên máy chủ
 
@@ -23,6 +22,7 @@ khách hàng hay lên WhatsApp. Chỉ bật trên nguồn công khai được ph
 
    ```dotenv
    LEGAL_AI_ENABLED=1
+   LEGAL_AI_WHATSAPP=1
    LEGAL_AI_UNTIL=2027-01-17
    LEGAL_AI_KEY_FILE=/run/secrets/legal-crawler-openai
    ```
@@ -36,6 +36,23 @@ khách hàng hay lên WhatsApp. Chỉ bật trên nguồn công khai được ph
 5. Đọc kết quả bằng lệnh bên dưới. Kiểm tra trích dẫn và phạm vi nguồn trước khi dùng.
    Dữ liệu tại ~/.legal-crawler-ai/review.db (thư mục 0700). Worker xóa bản ghi
    quá 30 ngày khi chạy. Khi ngừng triển khai cần quản lý tệp và bản sao lưu riêng.
+
+## Gửi phân tích lên WhatsApp
+
+Đặt cả hai biến trên thành 1 ở tiến trình gửi tin và tiến trình phân tích.
+Để chỉ phân tích nội bộ, bỏ LEGAL_AI_WHATSAPP hoặc đặt bằng 0.
+Chạy lại tiến trình nếu biến môi trường đang được nạp cố định.
+
+Bot gửi tin gốc ngay. Khi WhatsApp xác nhận thành công, bot ghi nhận kênh đó
+để gửi một tin bổ sung sau khi phân tích có trích dẫn khớp với nguồn.
+Tin bổ sung gồm tóm tắt, tối đa bốn tác động theo nhóm đối tượng, phạm vi đọc
+và liên kết gốc. Chỉ báo cáo nội bộ có đối chiếu khách hàng. Trích dẫn khớp
+không bảo đảm AI diễn giải đúng. Tin chưa hoàn thành hoặc cần kiểm tra thủ công
+không có thông báo AI. Không tự gửi lại toàn bộ kết quả cũ khi bật tính năng.
+
+Mỗi kênh thử gửi tối đa ba lần, cách nhau ít nhất năm phút, dùng lại kết quả đã lưu.
+Nếu mất phản hồi sau khi WhatsApp đã nhận tin thì lần thử lại có thể gây trùng.
+Khi bật lại, các tin đã xếp hàng trước khi tắt vẫn có thể được gửi trong thời hạn lưu.
 
 ## Đối chiếu khách hàng tại máy chủ
 
