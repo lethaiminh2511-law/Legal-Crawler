@@ -140,12 +140,13 @@ class LegalAI(unittest.TestCase):
             ai.deliver_notices(self.db, {"main": "a"}, send)
         send.assert_not_called()
 
-    def test_summary_follows_heading(self):
+    def test_notice_starts_with_summary(self):
         for scope in ("listing", "attachment excerpt: draft.pdf"):
             for result in (RESULT, dict(RESULT, impacts=[])):
                 with self.subTest(scope=scope, impacts=bool(result["impacts"])):
                     message = ai.vietnamese_notice(ITEM["url"], scope, result)
-                    self.assertTrue(message.startswith("🤖 *Phân tích sơ bộ bằng AI*\n\n📝 *Tóm tắt*\n"))
+                    self.assertTrue(message.startswith("📝 *Tóm tắt*\n" + result["summary"]))
+                    self.assertNotIn("Phân tích sơ bộ bằng AI", message)
 
     def test_unknown_impact(self):
         text = ai.vietnamese_notice(ITEM["url"], "listing", dict(RESULT, impacts=[]))

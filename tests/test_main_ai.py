@@ -44,7 +44,7 @@ class MainAITest(unittest.TestCase):
         calls = self.send.call_args_list
         self.assertEqual(len(calls), 36)
         self.assertTrue(all("Tin về công nghệ số" in c.args[0] for c in calls[:18]))
-        self.assertTrue(all("Phân tích sơ bộ" in c.args[0] for c in calls[18:]))
+        self.assertTrue(all(c.args[0].startswith("📝 *Tóm tắt*\n") for c in calls[18:]))
         self.digest.side_effect = None
         self.assertEqual(main.main(), 0)
         self.assertEqual(self.analyze.call_count, 9)
@@ -81,7 +81,7 @@ class MainAITest(unittest.TestCase):
         self.assertEqual(main.main(), 0)
         self.analyze.assert_called_once()
         self.assertEqual(self.send.call_count, 2)
-        self.assertTrue(all("Phân tích sơ bộ" in c.args[0] for c in self.send.call_args_list))
+        self.assertTrue(all(c.args[0].startswith("📝 *Tóm tắt*\n") for c in self.send.call_args_list))
 
     def test_daily_limit_is_shared_across_runs(self):
         os.environ.pop("LEGAL_AI_UNTIL")
@@ -117,7 +117,7 @@ class MainAITest(unittest.TestCase):
                 self.assertEqual(main.main(), 0)
                 self.assertEqual(self.analyze.call_count, i + 1)
         self.assertIn("until=none", self.log.getvalue())
-        self.assertEqual(sum("Phân tích sơ bộ" in c.args[0] for c in self.send.call_args_list), 6)
+        self.assertEqual(sum(c.args[0].startswith("📝 *Tóm tắt*\n") for c in self.send.call_args_list), 6)
 
     def test_invalid_or_expired_date_does_not_stop_originals(self):
         self.digest.side_effect = self.originals

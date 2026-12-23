@@ -202,8 +202,7 @@ def vietnamese_notice(url, scope, result):
     source = "trích đoạn tệp đính kèm" if scope.startswith("attachment") else "tiêu đề và mô tả hiện có"
     if scope.endswith("(truncated)"):
         source += " (đã rút gọn)"
-    lines = ["🤖 *Phân tích sơ bộ bằng AI*",
-             "📝 *Tóm tắt*\n" + short(result["summary"], 750)]
+    lines = ["📝 *Tóm tắt*\n" + short(result["summary"], 750)]
     impacts = result["impacts"]
     if impacts:
         points = []
