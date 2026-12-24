@@ -17,6 +17,7 @@ from crawlers.common.document_queue import open_queue
 from crawlers.common.document_text import scan_document
 from crawlers.common.priority import file_topics, is_source_item
 import whatsapp_sender as sender
+import legal_ai
 
 
 def check_dependencies():
@@ -46,6 +47,8 @@ def read_one(row, progress):
                                        topics=result["topics"], file=result["file"])
     if not file_topics(article):
         raise ValueError("Invalid attachment match")
+    if result.get('excerpt'):
+        article["_ai_excerpt_id"] = legal_ai.enqueue(article, result['excerpt'])
     return article
 
 

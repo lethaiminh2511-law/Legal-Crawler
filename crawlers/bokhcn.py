@@ -13,7 +13,7 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup
 
-from crawlers.common.dates import VN_TZ, try_parse_datetime
+from crawlers.common.dates import VN_TZ, html_publication_time, try_parse_datetime
 from crawlers.common.http import fetch_html
 from crawlers.common.io import write_json
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text
@@ -391,11 +391,14 @@ def parse_article(html: str, url: str) -> ParsedArticle:
         field = extract_labeled_value(soup, "Lĩnh vực")
         issued_date = extract_labeled_value(soup, "Ngày ban hành")
 
+    posted = html_publication_time(soup, ".detail-time, .article-date, .news-date, .publish-date, .detail__time")
     return ParsedLegalArticle(
         title=extract_title(soup),
         url=url,
         source=SOURCE_NAME,
         published_at=extract_published_at(soup),
+        source_published_at=posted,
+        publication_time_known=bool(posted),
         summary_raw=extract_summary(soup, url),
         code=code,
         agency=agency,
@@ -405,7 +408,7 @@ def parse_article(html: str, url: str) -> ParsedArticle:
     )
 
 
-def legal_article_to_json_dict(article: ParsedArticle) -> dict[str, Optional[str]]:
+def legal_article_to_json_dict(article: ParsedArticle) -> dict[str, str | bool | None]:
     output = article_to_json_dict(article)
     output.update(
         {

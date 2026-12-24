@@ -1,9 +1,12 @@
+import argparse
 import os
 import sys
 import subprocess
 from pathlib import Path
 import traceback
 
+import legal_ai
+import whatsapp_sender
 from crawlers.moj import APPRAISAL_DAYS, APPRAISAL_OUTPUT, APPRAISAL_URL, DEFAULT_PREFIXES as MOJ_PREFIXES
 from whatsapp_sender import resolve_window
 
@@ -44,7 +47,7 @@ def run_crawlers(*, appraisals_only: bool = False):
     selected_window = resolve_window("auto")
 
     for crawler_file in crawler_files:
-        print(f"▶ Running: {crawler_file.name}")
+        print(f"▶ Running: {crawler_file.name}", flush=True)
         module_name = f"crawlers.{crawler_file.stem}"
         if appraisals_only:
             crawler_args = [
@@ -86,14 +89,14 @@ def run_crawlers(*, appraisals_only: bool = False):
     return True
 
 
-def run_whatsapp_sender():
+def run_whatsapp_sender() -> int:
     whatsapp_file = Path("whatsapp_sender.py")
 
     if not whatsapp_file.exists():
         print("❌ whatsapp_sender.py not found")
-        return
+        return 1
 
-    print("\n📱 Running WhatsApp sender...")
+    print("\n📱 Running WhatsApp sender...", flush=True)
 
     try:
         subprocess.run(
@@ -101,21 +104,40 @@ def run_whatsapp_sender():
             check=True
         )
         print("✅ WhatsApp sender completed.")
+        return 0
 
     except subprocess.CalledProcessError as e:
-        traceback.print_exc()
-        print(f"❌ WhatsApp sender failed (exit code {e.returncode})")
+        if e.returncode == whatsapp_sender.AI_FALLBACK_EXIT:
+            print("⚠️ WhatsApp delivery completed with AI errors. Check AI reviews.")
+        else:
+            print(f"❌ WhatsApp sender failed (exit code {e.returncode})")
+        return e.returncode
 
 
-def main():
+def main(*, check_ai=False, retry_pending=False) -> int:
+    if check_ai:
+        return legal_ai.run_pending(check_only=True)
+    if retry_pending:
+        return whatsapp_sender.send_crawled_info_to_whatsapp([], retry_only=True).exit_code()
     if not run_crawlers():
         print("⚠️ Some sources failed. Continuing with the available feeds.")
     if not run_crawlers(appraisals_only=True):
         print("⚠️ MOJ appraisal refresh failed. Sending available feeds.")
-    run_whatsapp_sender()
+    sender_code = run_whatsapp_sender()
+    # Public reviews were prepared before each alert. Only private reports
+    # need a separate queue drain after delivery.
+    ai_code = 0 if legal_ai.publishing() else legal_ai.run_pending()
+    return sender_code or ai_code
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Crawl and send alerts with optional inline AI reviews.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check-ai", action="store_true",
+                      help="Validate local AI settings without crawling, API calls or messages")
+    mode.add_argument("--retry-pending", action="store_true",
+                      help="Send due WhatsApp alerts with cached reviews without crawling or calling OpenAI")
+    args = parser.parse_args()
     # Record mixed feeds even if today's undated-time posts fail the topic filter.
     os.environ["LEGAL_CALENDAR_DISCOVERY"] = ".state/calendar_sources"
-    main()
+    raise SystemExit(main(check_ai=args.check_ai, retry_pending=args.retry_pending))

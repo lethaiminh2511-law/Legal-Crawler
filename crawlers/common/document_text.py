@@ -118,6 +118,12 @@ class _Scan:
         hits = keyword_hits(text, TOPIC_KEYWORDS, whole_words=True)
         if hits:
             self.topics, self.file = hits, name
+            if os.getenv("LEGAL_AI_ENABLED") == "1":
+                # Include context near a hit even in long PDFs.
+                lower = text.lower()
+                pos = min((i for hit in hits if (i := lower.find(hit.lower())) >= 0), default=0)
+                start = max(0, pos - 1800)
+                self.excerpt = text[start:start+8000]
         return bool(hits)
 
     def pdf(self, data, name):
@@ -247,4 +253,4 @@ def scan_document(data: bytes, filename: str, *, progress: dict | None = None) -
         scan.visit(data, name)
     except FAILURES as exc:
         scan.error(name, exc)
-    return {"topics": scan.topics, "file": scan.file, "errors": scan.errors}
+    return {**({"excerpt": scan.excerpt} if hasattr(scan, "excerpt") else {}), "topics": scan.topics, "file": scan.file, "errors": scan.errors}

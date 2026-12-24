@@ -54,7 +54,8 @@ def mst_list(html: str) -> list[dict]:
         if title:
             found[url] = dict(url=url, title=title, summary_raw=title, source=mst.SOURCE_NAME,
                               code=clean_text(code.get_text(" ")) if code else "",
-                              published_at=format_datetime(match[1]) if match else None)
+                              published_at=format_datetime(match[1]) if match else None,
+                              publication_time_known=False)
     return list(found.values())
 
 
@@ -170,8 +171,9 @@ def enrich_row(name: str, session: requests.Session, row: dict) -> dict:
     elif name.startswith("ct-"):
         fields = ct.article_to_json_dict(ct.parse_article_detail(html, ct.ParsedArticle(**row)))
     elif name == "vib":
-        fields = vibonline.article_to_json_dict(vibonline.parse_article_detail(html, vibonline.ParsedArticle(**row)))
-        fields["published_at"] = row["published_at"]
+        detail = vibonline.parse_article_detail(html, vibonline.ParsedArticle(**row))
+        detail.published_at = row["published_at"]  # Keep the listing date for discovery.
+        fields = vibonline.article_to_json_dict(detail)
         fields["download_urls"] = attachment_links(name, html, url)
         if fields.get("attachment_count") and not fields["download_urls"]:
             raise ValueError("VIB detail shows files but contains no readable download links")
@@ -180,6 +182,13 @@ def enrich_row(name: str, session: requests.Session, row: dict) -> dict:
     else:
         return row
     result = {**row, **{k: v for k, v in fields.items() if v}}
+    if fields.get("published_at") or fields.get("source_published_at"):
+        # Replace precision together with the date, including an explicit False.
+        for key in ("publication_time_known", "source_published_at"):
+            if key in fields:
+                result[key] = fields[key]
+            else:
+                result.pop(key, None)
     if name.startswith(("mst-", "vh-", "ct-")):
         result["download_urls"] = downloads(name, html, url)
     # Never lose a topic already visible on the listing when a site returns

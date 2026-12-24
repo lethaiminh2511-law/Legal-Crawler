@@ -15,6 +15,7 @@ import requests
 
 from crawlers.common.dates import publication_time
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
+from crawlers.common.models import ParsedArticle as BaseArticle, article_to_json_dict as base_fields
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -52,12 +53,7 @@ POLITE_DELAY_SECONDS = 0.8
 
 
 @dataclass
-class ParsedArticle:
-    title: str
-    url: str
-    source: str
-    published_at: Optional[str]
-    summary_raw: str
+class ParsedArticle(BaseArticle):
     category_url: str
 
 
@@ -189,20 +185,9 @@ def extract_listing_articles(payload: Any, category_id: str) -> list[ParsedArtic
         if not title:
             continue
 
-        published_at = format_datetime(
-            first_present(
-                item,
-                [
-                    "publicationTime",
-                    "publishDate",
-                    "publishTime",
-                    "publishedAt",
-                    "createdDate",
-                    "createTime",
-                    "date",
-                ],
-            )
-        )
+        published = first_present(item, ["publicationTime", "publishDate", "publishTime", "publishedAt"])
+        fallback = first_present(item, ["createdDate", "createTime", "date"])
+        published_at = format_datetime(published if published is not None else fallback)
         summary = clean_text(
             first_present(item, ["description", "summary", "brief", "sapo", "introtext"])
         )
@@ -213,6 +198,7 @@ def extract_listing_articles(payload: Any, category_id: str) -> list[ParsedArtic
                 url=build_article_url(item),
                 source=SOURCE_NAME,
                 published_at=published_at,
+                publication_time_known=published is not None and ":" in (published_at or ""),
                 summary_raw=summary,
                 category_url=category_url,
             )
@@ -302,11 +288,7 @@ def is_older_than_window(
 
 def article_to_json_dict(article: ParsedArticle) -> dict:
     return {
-        "title": article.title,
-        "url": article.url,
-        "source": article.source,
-        "published_at": article.published_at,
-        "summary_raw": article.summary_raw,
+        **base_fields(article),
         "category_url": article.category_url,
     }
 

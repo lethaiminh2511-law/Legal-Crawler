@@ -5,7 +5,6 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
 from urllib.parse import urljoin, urlparse
@@ -15,6 +14,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from crawlers.common.dates import publication_time
+from crawlers.common.models import ParsedArticle, article_to_json_dict
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -41,15 +41,6 @@ HEADERS = {
 
 REQUEST_TIMEOUT = 20
 POLITE_DELAY_SECONDS = 0.8
-
-
-@dataclass
-class ParsedArticle:
-    title: str
-    url: str
-    source: str
-    published_at: Optional[str]
-    summary_raw: str
 
 
 def clean_text(text: Optional[str]) -> str:
@@ -195,7 +186,7 @@ def try_parse_datetime(raw: str) -> Optional[datetime]:
     return None
 
 
-def extract_published_at(soup: BeautifulSoup) -> Optional[str]:
+def extract_published_at(soup: BeautifulSoup, *, include_edits=True) -> Optional[str]:
     meta_date = extract_meta_content(
         soup,
         ("property", "article:published_time"),
@@ -203,21 +194,23 @@ def extract_published_at(soup: BeautifulSoup) -> Optional[str]:
         ("name", "publishdate"),
         ("name", "date"),
         ("name", "DC.Date"),
-        ("name", "Date.Created"),
-        ("name", "Date.Modified"),
     )
+    if not meta_date and include_edits:
+        meta_date = extract_meta_content(soup, ("name", "Date.Created"), ("name", "Date.Modified"))
     if meta_date:
         parsed = try_parse_datetime(meta_date)
         if parsed:
-            return publication_time(parsed, meta_date)
+            return publication_time(parsed, normalize_pccc_datetime_text(meta_date))
 
     time_tag = soup.find("time")
     if time_tag:
         time_text = clean_text(time_tag.get("datetime") or time_tag.get_text(" "))
         parsed = try_parse_datetime(time_text)
         if parsed:
-            return publication_time(parsed, time_text)
+            return publication_time(parsed, normalize_pccc_datetime_text(time_text))
 
+    if not include_edits:
+        return None
     page_text = clean_text(soup.get_text(" "))
     match = DATE_PATTERN.search(page_text)
     if match:
@@ -335,11 +328,19 @@ def extract_summary(soup: BeautifulSoup) -> str:
 def parse_article(html: str, url: str) -> ParsedArticle:
     soup = BeautifulSoup(html, "html.parser")
 
+    # Keep legacy creation/edit times for scheduling only. Prefer a visible
+    # posting time for the message when the only metadata is an edit date.
+    scheduled = extract_published_at(soup)
+    posted = scheduled
+    if soup.select_one('meta[name="Date.Created"], meta[name="Date.Modified"]'):
+        posted = extract_published_at(soup, include_edits=False)
     return ParsedArticle(
         title=extract_title(soup),
         url=url,
         source=SOURCE_NAME,
-        published_at=extract_published_at(soup),
+        published_at=scheduled,
+        source_published_at=posted if ":" in (posted or "") else None,
+        publication_time_known=":" in (posted or ""),
         summary_raw=extract_summary(soup),
     )
 
@@ -373,16 +374,6 @@ def is_within_days(published_at: Optional[str], days: Optional[int]) -> bool:
 
     cutoff = datetime.now(VN_TZ) - timedelta(days=days)
     return parsed >= cutoff
-
-
-def article_to_json_dict(article: ParsedArticle) -> dict:
-    return {
-        "title": article.title,
-        "url": article.url,
-        "source": article.source,
-        "published_at": article.published_at,
-        "summary_raw": article.summary_raw,
-    }
 
 
 def crawl_canh_sat_pccc(

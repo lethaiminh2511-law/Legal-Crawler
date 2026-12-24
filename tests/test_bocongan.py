@@ -1,3 +1,4 @@
+import os
 import unittest
 from datetime import datetime
 from unittest.mock import patch
@@ -24,6 +25,16 @@ class FakeSession:
 
 
 class BoCongAnCrawlerTest(unittest.TestCase):
+    def test_cli_cookie_only_comes_from_runtime_configuration(self):
+        with patch.dict(os.environ, clear=True), patch("sys.argv", ["bocongan.py"]), \
+                patch.object(bocongan, "crawl_bo_cong_an", return_value=[]) as crawl, \
+                patch("builtins.open"), patch("builtins.print"), patch.object(bocongan.logging, "basicConfig"):
+            bocongan.main()
+            self.assertIsNone(crawl.call_args.kwargs["cookie"])
+            os.environ["BOCONGAN_COOKIE"] = "fixture"
+            bocongan.main()
+            self.assertEqual(crawl.call_args.kwargs["cookie"], "fixture")
+
     def test_fetch_draft_document_page_sends_res_type_and_run_date_start_from(self):
         session = FakeSession()
 

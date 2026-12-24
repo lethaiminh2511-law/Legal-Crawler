@@ -83,7 +83,7 @@ class MainRunnerTest(unittest.TestCase):
             )
 
     def test_run_main_only_prints_failure_message_when_crawlers_fail(self):
-        with patch.object(main, "run_crawlers", return_value=True):
+        with patch.object(main, "run_crawlers", return_value=True), patch.object(main.legal_ai, "run_pending"):
             with patch.object(main, "run_whatsapp_sender") as sender:
                 output = io.StringIO()
                 with redirect_stdout(output):

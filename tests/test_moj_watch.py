@@ -65,10 +65,11 @@ class WatchTest(unittest.TestCase):
         self.assertEqual(self.send.call_count, 4)
         self.assertIn(FILE, self.send.call_args.args[0])
         item = moj.article_to_json_dict(moj.extract_listing_articles(self.listing, moj.APPRAISAL_URL)[-1])
+        self.send.reset_mock()
         sender.send_crawled_info_to_whatsapp(
             [item], history_path=self.state / "moj_alerts.sqlite3", now=NOW + timedelta(minutes=6)
         )
-        self.assertEqual(self.send.call_count, 4)
+        self.send.assert_called_once_with("Không có thông tin mới được crawl.", "B")
 
     def test_nonmatching_post_is_silent_even_for_test_channel(self):
         self.listing = card("nothing", "Lịch công tác")

@@ -44,9 +44,11 @@ class DateWatchTest(unittest.TestCase):
         rows = [post(1), post(2, "Nghị định về nhãn hiệu"), post(3, "Dự thảo nghị định"), post(4, "Lịch họp")]
         self.poll(rows)
         self.poll(rows, 5)
-        self.digest(rows)
         self.assertEqual(self.send.call_count, 4)
         self.assertTrue(all("00:00" not in call.args[0] for call in self.send.call_args_list))
+        self.send.reset_mock()
+        self.digest(rows)
+        self.send.assert_called_once_with("Không có thông tin mới được crawl.", "B")
 
     def test_digest_and_watcher_share_state_across_both_government_lists(self):
         first = post(1)
