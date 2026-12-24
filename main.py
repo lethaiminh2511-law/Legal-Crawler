@@ -107,36 +107,36 @@ def run_whatsapp_sender() -> int:
         return 0
 
     except subprocess.CalledProcessError as e:
-        print(f"❌ WhatsApp sender failed (exit code {e.returncode})")
+        if e.returncode == whatsapp_sender.AI_FALLBACK_EXIT:
+            print("⚠️ WhatsApp delivery completed with AI errors. Check AI reviews.")
+        else:
+            print(f"❌ WhatsApp sender failed (exit code {e.returncode})")
         return e.returncode
 
 
 def main(*, check_ai=False, retry_pending=False) -> int:
-    batch = whatsapp_sender.WhatsAppBatch()
     if check_ai:
-        return legal_ai.run_pending(whatsapp_sender.CHANNELS, batch.send, check_only=True)
+        return legal_ai.run_pending(check_only=True)
     if retry_pending:
-        report = whatsapp_sender.send_crawled_info_to_whatsapp([], retry_only=True, batch=batch)
-        sender_code = report.exit_code()
-        ai_code = legal_ai.run_pending(whatsapp_sender.CHANNELS, batch.send, cached_only=True)
-        return sender_code or ai_code
+        return whatsapp_sender.send_crawled_info_to_whatsapp([], retry_only=True).exit_code()
     if not run_crawlers():
         print("⚠️ Some sources failed. Continuing with the available feeds.")
     if not run_crawlers(appraisals_only=True):
         print("⚠️ MOJ appraisal refresh failed. Sending available feeds.")
     sender_code = run_whatsapp_sender()
-    # A partial delivery still qualifies the channels that received the original.
-    ai_code = legal_ai.run_pending(whatsapp_sender.CHANNELS, batch.send)
+    # Public reviews were prepared before each alert. Only private reports
+    # need a separate queue drain after delivery.
+    ai_code = 0 if legal_ai.publishing() else legal_ai.run_pending()
     return sender_code or ai_code
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Crawl, send alerts, then process legal AI reviews.")
+    parser = argparse.ArgumentParser(description="Crawl and send alerts with optional inline AI reviews.")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check-ai", action="store_true",
                       help="Validate local AI settings without crawling, API calls or messages")
     mode.add_argument("--retry-pending", action="store_true",
-                      help="Send due WhatsApp alerts and cached notices without crawling or calling OpenAI")
+                      help="Send due WhatsApp alerts with cached reviews without crawling or calling OpenAI")
     args = parser.parse_args()
     # Record mixed feeds even if today's undated-time posts fail the topic filter.
     os.environ["LEGAL_CALENDAR_DISCOVERY"] = ".state/calendar_sources"

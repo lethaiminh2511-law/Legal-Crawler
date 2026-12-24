@@ -23,16 +23,17 @@ class LegalAI(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        env = patch.dict(os.environ, LEGAL_AI_ENABLED="1", LEGAL_AI_DIR=tmp.name)
-        env.start()
-        self.addCleanup(env.stop)
+        self.enterContext(patch.dict(os.environ, LEGAL_AI_ENABLED="1", LEGAL_AI_WHATSAPP="1",
+                                     LEGAL_AI_DIR=tmp.name))
+        self.enterContext(patch.object(ai, "read_config", return_value=(None, "mock")))
         self.db = ai.connect()
         self.addCleanup(self.db.close)
-        post = patch("requests.Session.post")
-        self.post = post.start()
-        self.addCleanup(post.stop)
+        self.post = self.enterContext(patch("requests.Session.post"))
+        self.respond(RESULT)
+
+    def respond(self, result):
         self.post.return_value.json.return_value = dict(status="completed", output=[
-            dict(type="message", content=[dict(type="output_text", text=json.dumps(RESULT))])])
+            dict(type="message", content=[dict(type="output_text", text=json.dumps(result))])])
 
     def test_private_roles_cached_across_channels(self):
         for _ in range(2):
@@ -87,67 +88,118 @@ class LegalAI(unittest.TestCase):
         self.assertIn("draft.docx", report["scope"])
         self.assertEqual(report["status"], "ready")
 
-    @patch.dict(os.environ, LEGAL_AI_WHATSAPP="1")
-    def test_followup_only_after_delivery_and_ready(self):
-        channels = {"main": "a", "test": "b"}
-        with patch.object(sender, "try_send", side_effect=[True, False, True]):
-            for name, channel in [*channels.items(), ("main", "a")]:
-                sender.send_article(ITEM, name, channel)
-        send = Mock(return_value=True)
-        ai.deliver_notices(self.db, channels, send)
-        send.assert_not_called()
-        ai.process(self.db, "mock")
-        for _ in range(2):
-            ai.deliver_notices(self.db, channels, send)
-        send.assert_called_once()
-        message, name, channel = send.call_args.args
-        self.assertEqual((name, channel), ("main", "a"))
-        for text in ("Nhà cung cấp dịch vụ quảng cáo", "Trực tiếp", RESULT["summary"], ITEM["url"]):
+    def test_verified_review_replaces_raw_summary_and_is_reused(self):
+        item = dict(ITEM, source="Báo Chính phủ")
+        batch = sender.WhatsAppBatch()
+        message = batch.prepare(item)
+        self.assertEqual(message, batch.prepare(item))
+        self.assertEqual(message, sender.WhatsAppBatch().prepare(item, cached_only=True))
+        self.assertEqual(message, sender.WhatsAppBatch().prepare(item))
+        self.assertEqual(self.post.call_count, 1)
+        self.assertEqual(message.count("📝 *Tóm tắt*"), 1)
+        self.assertEqual(message.count("🎯 *Tác động dự kiến*"), 1)
+        self.assertEqual(message.count(ITEM["url"]), 1)
+        for text in (item["title"], item["source"], RESULT["summary"], "Nhà cung cấp dịch vụ quảng cáo",
+                     "Trực tiếp", RESULT["impacts"][0]["reason"]):
             self.assertIn(text, message)
-        for text in ("ad_provider", "direct", QUOTE):
+        for text in ("ad_provider", "direct", QUOTE, "Phạm vi đọc", "Phân tích sơ bộ bằng AI"):
             self.assertNotIn(text, message)
         self.assertEqual(set(ai.ROLES), set(ai.ROLE_NAMES))
 
-    @patch.dict(os.environ, LEGAL_AI_WHATSAPP="1")
-    def test_file_retry_per_channel(self):
-        item = dict(ITEM, attachment_match={"file": "a.docx"})
-        item["_ai_excerpt_id"] = ai.enqueue(item, QUOTE)
-        channels = {"main": "a", "test": "b"}
-        with patch.object(sender, "try_send", return_value=True):
-            for name, channel in channels.items():
-                sender.send_article(item, name, channel)
-        ai.process(self.db, "mock")
-        self.assertFalse(ai.process(self.db, "mock"))
-        send = Mock(side_effect=[False, True, True])
-        ai.deliver_notices(self.db, channels, send)
-        ai.deliver_notices(self.db, channels, send)
-        self.assertEqual(send.call_count, 2)
-        with self.db:
-            self.db.execute("UPDATE notices SET due=0")
-        ai.deliver_notices(self.db, channels, send)
-        self.assertEqual([c.args[2] for c in send.call_args_list], ["a", "b", "a"])
-        self.assertIn("trích đoạn tệp đính kèm", send.call_args.args[0])
+    def test_changed_body_cannot_reuse_review_for_same_url(self):
+        batch = sender.WhatsAppBatch()
+        self.assertIn(RESULT["summary"], batch.prepare(ITEM))
+        changed = dict(ITEM, summary_raw="Nội dung mới của bản dự thảo.")
+        self.assertEqual(batch.prepare(changed, cached_only=True), sender.article_text(changed))
         self.assertEqual(self.post.call_count, 1)
 
-    def test_private_only_and_failed_evidence(self):
-        send = Mock()
-        with patch.dict(os.environ, LEGAL_AI_WHATSAPP="0"), patch.object(sender, "try_send", return_value=True):
-            sender.send_article(ITEM, "main", "a")
-            ai.process(self.db, "mock")
-        with patch.dict(os.environ, LEGAL_AI_WHATSAPP="1"), patch.object(sender, "try_send", return_value=True):
-            sender.send_article(dict(ITEM, summary_raw="Thiếu căn cứ"), "main", "a")
-            ai.process(self.db, "mock")
-            ai.deliver_notices(self.db, {"main": "a"}, send)
+    def test_unverified_impact_falls_back_for_entire_message(self):
+        bad = dict(RESULT["impacts"][0], quote="Trích dẫn này không có trong nguồn.")
+        self.respond(dict(RESULT, impacts=[bad]))
+        batch = sender.WhatsAppBatch()
+        for _ in range(2):
+            self.assertEqual(batch.prepare(ITEM), sender.article_text(ITEM))
+        self.assertEqual(self.post.call_count, 1)
+        report, = ai.reports(self.db, {})
+        self.assertEqual(report["status"], "review")
+
+    def test_temporary_failure_reuses_source_summary_across_channels(self):
+        self.post.side_effect = requests.Timeout()
+        batch = sender.WhatsAppBatch()
+        for _ in range(2):
+            self.assertEqual(batch.prepare(ITEM), sender.article_text(ITEM))
+        self.assertEqual(self.post.call_count, 1)
+        report, = ai.reports(self.db, {})
+        self.assertEqual(report["status"], "pending")
+
+    def test_private_mode_never_publishes_cached_analysis(self):
+        ai.enqueue(ITEM)
+        ai.process(self.db, "mock")
+        with patch.dict(os.environ, LEGAL_AI_WHATSAPP="0"):
+            self.assertEqual(sender.WhatsAppBatch().prepare(ITEM), sender.article_text(ITEM))
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_attachment_review_keeps_topics_and_unique_downloads(self):
+        file_url = "https://vibonline.com.vn/files/ho-so.zip"
+        other = "https://vibonline.com.vn/files/phu-luc.pdf"
+        item = dict(ITEM, url="https://vibonline.com.vn/du_thao/example",
+                    summary_raw="Mô tả gốc " + file_url,
+                    download_urls=[other, file_url, other],
+                    attachment_match=dict(source="vib", url=file_url, file="ho-so.zip / draft.docx",
+                                          topics=["dữ liệu cá nhân"]))
+        item["_ai_excerpt_id"] = ai.enqueue(item, "dữ liệu cá nhân " + QUOTE)
+        message = sender.WhatsAppBatch().prepare(item)
+        self.assertIn(QUOTE, self.post.call_args.kwargs["json"]["input"])
+        self.assertEqual(message.count("📝 *Tóm tắt*"), 1)
+        self.assertIn(RESULT["summary"], message)
+        self.assertIn("🔎 *Khớp trong tệp*\ndraft.docx\ndữ liệu cá nhân", message)
+        self.assertIn("📎 *Tải xuống*\n" + file_url + "\n" + other, message)
+        for link in (file_url, other, item["url"]):
+            self.assertEqual(message.count(link), 1)
+        for text in ("Phạm vi đọc", "Mô tả gốc", QUOTE):
+            self.assertNotIn(text, message)
+
+    def test_attachment_quote_in_listing_but_absent_from_excerpt_is_rejected(self):
+        item = dict(ITEM, attachment_match={"file": "draft.docx"})
+        item["_ai_excerpt_id"] = ai.enqueue(item, "Tệp đính kèm chỉ nêu ngày họp.")
+        self.assertEqual(sender.WhatsAppBatch().prepare(item), sender.article_text(item))
+        self.assertNotIn(QUOTE, self.post.call_args.kwargs["json"]["input"])
+        report, = ai.reports(self.db, {})
+        self.assertEqual(report["status"], "review")
+
+    def test_missing_or_foreign_excerpt_id_cannot_publish_another_review(self):
+        uid = ai.enqueue(dict(ITEM, attachment_match={"file": "draft.docx"}), QUOTE)
+        ai.process(self.db, "mock")
+        batch = sender.WhatsAppBatch()
+        self.assertIn(RESULT["summary"], batch.prepare(dict(ITEM, _ai_excerpt_id=uid)))
+        for wrong_id in (uid, "missing"):
+            with self.subTest(excerpt=wrong_id):
+                item = dict(ITEM, url="https://example.org/other", summary_raw="Mô tả khác.",
+                            _ai_excerpt_id=wrong_id)
+                self.assertEqual(batch.prepare(item), sender.article_text(item))
+        self.assertEqual(self.post.call_count, 1)
+
+    def test_no_impact_still_contains_one_summary_and_source(self):
+        self.respond(dict(RESULT, impacts=[]))
+        message = sender.WhatsAppBatch().prepare(ITEM)
+        self.assertIn("Chưa đủ căn cứ", message)
+        self.assertEqual(message.count(RESULT["summary"]), 1)
+        self.assertEqual(message.count(ITEM["url"]), 1)
+        self.assertNotIn("Phạm vi đọc", message)
+        self.assertNotIn(QUOTE, message)
+
+    def test_legacy_pending_notices_never_trigger_a_followup(self):
+        uid = ai.enqueue(ITEM)
+        with self.db:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS notices(
+                job TEXT REFERENCES jobs(id) ON DELETE CASCADE, channel TEXT,
+                sent INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0, due INTEGER DEFAULT 0,
+                PRIMARY KEY(job,channel))""")
+            self.db.execute("INSERT INTO notices(job,channel) VALUES (?,?)", (uid, "a"))
+        with patch.object(sender, "try_send") as send:
+            self.assertEqual(ai.run_pending(), 0)
+            self.assertEqual(ai.run_pending(), 0)
+            message = sender.WhatsAppBatch().prepare(ITEM, cached_only=True)
         send.assert_not_called()
-
-    def test_notice_starts_with_summary(self):
-        for scope in ("listing", "attachment excerpt: draft.pdf"):
-            for result in (RESULT, dict(RESULT, impacts=[])):
-                with self.subTest(scope=scope, impacts=bool(result["impacts"])):
-                    message = ai.vietnamese_notice(ITEM["url"], scope, result)
-                    self.assertTrue(message.startswith("📝 *Tóm tắt*\n" + result["summary"]))
-                    self.assertNotIn("Phân tích sơ bộ bằng AI", message)
-
-    def test_unknown_impact(self):
-        text = ai.vietnamese_notice(ITEM["url"], "listing", dict(RESULT, impacts=[]))
-        self.assertIn("Chưa đủ căn cứ", text)
+        self.assertIn(RESULT["summary"], message)
+        self.assertEqual(self.post.call_count, 1)

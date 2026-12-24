@@ -67,18 +67,55 @@ class WhatsAppDeliveryTest(unittest.TestCase):
         with closing(sqlite3.connect(self.history.parent / "date_alerts.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT COUNT(*), COUNT(payload) FROM deliveries").fetchone(), (6, 0))
 
-    def test_partial_failure_retries_only_failed_channel_then_registers_ai(self):
+    def test_partial_failure_retries_only_failed_channel_with_the_same_message(self):
         self.post.side_effect = [response(id="ok"), response(503), response(id="ok")]
-        item = dict(ARTICLES[0], _ai_excerpt_id="job")
-        with patch.object(sender.legal_ai, "register_delivery") as register:
-            report = self.digest([item])
-            self.assertEqual((report.sent, report.failed), (1, 1))
-            register.assert_called_once_with("job", item["url"], "a@newsletter")
-            self.digest([], NOW + timedelta(minutes=5))
-            self.digest([item], NOW + timedelta(minutes=10))
-        self.assertEqual([c.args[2] for c in register.call_args_list], ["a@newsletter", "b@newsletter"])
+        item = dict(ARTICLES[0], summary_raw="Quỹ hỗ trợ nghiên cứu.")
+        report = self.digest([item])
+        self.assertEqual((report.sent, report.failed), (1, 1))
+        recovered = self.digest([], NOW + timedelta(minutes=5))
+        self.assertEqual((recovered.sent, recovered.failed), (1, 0))
+        self.assertEqual(self.digest([item], NOW + timedelta(minutes=10)).sent, 0)
         self.assertEqual([c.kwargs["json"]["chatId"] for c in self.post.call_args_list],
                          ["a@newsletter", "b@newsletter", "b@newsletter"])
+        self.assertEqual(self.post.call_args_list[1], self.post.call_args_list[2])
+        self.assertIn(item["summary_raw"], self.post.call_args.kwargs["json"]["text"])
+
+    def test_article_text_uses_source_time_in_vietnam_even_if_scheduled_by_date(self):
+        expected = "📅 *Thời gian đăng:* 16:02 ngày 24/12/2026"
+        for fields, label in [
+            (dict(published_at="2026-12-24 16:02"), expected),
+            (dict(published_at="2026-12-24T09:02:00Z"), expected),
+            (dict(published_at="16:02 24-12-2026"), expected),
+            (dict(published_at="2026-12-24T09:02Z"), expected),
+            (dict(published_at="2026-12-23T18:02:00+00:00"), "📅 *Thời gian đăng:* 01:02 ngày 24/12/2026"),
+            (dict(published_at="2026-12-24 00:00", publication_time_known=True),
+             "📅 *Thời gian đăng:* 00:00 ngày 24/12/2026"),
+            (dict(published_at="2026-12-23", date_only=True, publication_time_known=True,
+                  source_published_at="2026-12-24 16:02"), expected),
+        ]:
+            with self.subTest(fields=fields):
+                item = dict(ARTICLES[0], source="Báo thử nghiệm", summary_raw="Quỹ phát triển R&D.", **fields)
+                text = sender.article_text(item)
+                self.assertIn(label, text.splitlines())
+                self.assertNotIn("Tin mới", text)
+                self.assertNotIn("Phạm vi đọc", text)
+                for field in ("title", "source", "summary_raw", "url"):
+                    self.assertIn(item[field], text)
+
+    def test_article_text_uses_tin_moi_when_source_does_not_give_a_time(self):
+        for fields in [
+            dict(published_at="2026-12-24"),
+            dict(published_at="2026-12-24 00:00", date_only=True),
+            dict(published_at="2026-12-24 16:02", publication_time_known=False),
+            dict(published_at=None),
+            dict(published_at="invalid"),
+        ]:
+            with self.subTest(fields=fields):
+                text = sender.article_text(dict(ARTICLES[0], **fields))
+                self.assertIn("📅 *Tin mới*", text.splitlines())
+                self.assertNotIn("Thời gian đăng", text)
+                self.assertNotIn("00:00", text)
+                self.assertNotIn("Phạm vi đọc", text)
 
     def test_starting_waits_outside_sqlite_then_retries_only_the_rejected_post(self):
         self.post.side_effect = [response(422, status="STARTING"), response(id="a"), response(id="b")]
@@ -93,11 +130,11 @@ class WhatsAppDeliveryTest(unittest.TestCase):
             return response(status=next(states))
 
         self.get.side_effect = probe
-        with patch.dict(os.environ, SESSION_NAME="demo session"), patch.object(
-                sender.legal_ai, "register_delivery") as register:
+        with patch.dict(os.environ, SESSION_NAME="demo session"):
             report = self.digest(ARTICLES[:1])
         self.assertEqual((report.sent, report.failed, report.deferred), (2, 0, 0))
-        self.assertEqual(register.call_count, 2)
+        self.assertEqual([c.kwargs["json"]["chatId"] for c in self.post.call_args_list],
+                         ["a@newsletter", "a@newsletter", "b@newsletter"])
         self.assertEqual(self.get.call_count, 2)
         self.assertEqual(self.post.call_args_list[0], self.post.call_args_list[1])
         self.digest(ARTICLES[:1])
@@ -237,6 +274,13 @@ class WhatsAppDeliveryTest(unittest.TestCase):
             self.assertEqual(sender.main(["--check"]), 1)
         self.assertEqual(list(self.folder.iterdir()), [])
         self.post.assert_not_called()
+
+    def test_main_reports_ai_only_errors_separately_from_delivery_failures(self):
+        error = subprocess.CalledProcessError(sender.AI_FALLBACK_EXIT, ["whatsapp_sender.py"])
+        with patch.object(main.subprocess, "run", side_effect=error), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(main.run_whatsapp_sender(), sender.AI_FALLBACK_EXIT)
+        self.assertIn("delivery completed with AI errors", output.getvalue())
+        self.assertNotIn("sender failed", output.getvalue())
 
     def test_main_propagates_failed_sender_exit(self):
         output = io.StringIO()

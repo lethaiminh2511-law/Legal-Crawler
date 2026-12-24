@@ -370,6 +370,7 @@ def article_to_json_dict(article: ParsedArticle) -> dict:
         "url": article.url,
         "source": article.source,
         "published_at": article.published_at,
+        "publication_time_known": False,  # The listing provides a calendar date only.
         "summary_raw": article.summary_raw,
         "category": article.category,
         "status": article.status,

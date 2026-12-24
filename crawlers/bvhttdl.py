@@ -13,10 +13,11 @@ from urllib.parse import urljoin, urlparse
 import requests
 from bs4 import BeautifulSoup, Tag
 
-from crawlers.common.dates import VN_TZ, format_datetime, is_within_days
+from crawlers.common.dates import VN_TZ, explicit_timestamp, format_datetime, html_publication_time, is_within_days
 from crawlers.common.http import fetch_html
 from crawlers.common.io import write_json
 from crawlers.common.keywords import is_relevant_text
+from crawlers.common.models import ParsedArticle as BaseArticle, article_to_json_dict as base_fields
 from crawlers.common.text import clean_text
 
 
@@ -58,12 +59,7 @@ HEADERS = {
 
 
 @dataclass
-class ParsedBvhttdlArticle:
-    title: str
-    url: str
-    source: str
-    published_at: Optional[str]
-    summary_raw: str
+class ParsedBvhttdlArticle(BaseArticle):
     category: str
     category_url: str
     document_type: str = ""
@@ -354,6 +350,7 @@ def extract_listing_articles(html: str, page_url: str, section: str) -> list[Par
             url=url,
             source=SOURCE_NAME,
             published_at=deadline_start or normalize_date(date_text),
+            publication_time_known=False,
             summary_raw=title,
             category=category,
             category_url=page_url,
@@ -380,9 +377,10 @@ def enrich_article_from_detail(article: ParsedBvhttdlArticle, html: str) -> Pars
     summary = extract_summary(soup) or article.summary_raw
     deadline_start, deadline_end = extract_deadline_dates(page_text)
 
+    posted = extract_labeled_value(soup, "Ngày đăng")
     issued_date = (
         extract_labeled_value(soup, "Ngày ban hành")
-        or extract_labeled_value(soup, "Ngày đăng")
+        or posted
         or extract_labeled_value(soup, "Ngày hiệu lực")
     )
     published_at = (
@@ -392,11 +390,14 @@ def enrich_article_from_detail(article: ParsedBvhttdlArticle, html: str) -> Pars
         or normalize_date(page_text)
     )
 
+    source_time = explicit_timestamp(posted) or html_publication_time(soup) or article.posting_time()
     return ParsedBvhttdlArticle(
         title=title,
         url=article.url,
         source=article.source,
         published_at=published_at,
+        source_published_at=source_time,
+        publication_time_known=bool(source_time),
         summary_raw=summary,
         category=article.category,
         category_url=article.category_url,
@@ -454,13 +455,9 @@ def is_relevant_article(
     )
 
 
-def article_to_json_dict(article: ParsedBvhttdlArticle) -> dict[str, Optional[str]]:
+def article_to_json_dict(article: ParsedBvhttdlArticle) -> dict[str, str | bool | None]:
     return {
-        "title": article.title,
-        "url": article.url,
-        "source": article.source,
-        "published_at": article.published_at,
-        "summary_raw": article.summary_raw,
+        **base_fields(article),
         "category": article.category,
         "category_url": article.category_url,
         "document_type": article.document_type,

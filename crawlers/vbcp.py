@@ -338,6 +338,7 @@ def document_to_json_dict(document: ParsedDocument) -> dict[str, object]:
         "url": document.url,
         "source": document.source,
         "published_at": document.published_at,
+        "publication_time_known": False,  # Ngày ban hành
         "summary_raw": document.summary_raw,
         "code": document.code,
         "issued_date": document.issued_date,

@@ -15,7 +15,9 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup, Tag
 
+from crawlers.common.dates import explicit_timestamp, html_publication_time
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
+from crawlers.common.models import ParsedArticle as BaseArticle, article_to_json_dict as base_fields
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -61,12 +63,7 @@ POLITE_DELAY_SECONDS = 0.8
 
 
 @dataclass
-class ParsedArticle:
-    title: str
-    url: str
-    source: str
-    published_at: Optional[str]
-    summary_raw: str
+class ParsedArticle(BaseArticle):
     category_url: str
     download_urls: list[str] = field(default_factory=list)
 
@@ -203,7 +200,7 @@ def extract_listing_date(node: Tag) -> Optional[str]:
     return value[:10] if value and not match[2] else value
 
 
-def appraisal_listing_date(link: Tag) -> tuple[Tag, Optional[str]]:
+def appraisal_listing_date(link: Tag) -> tuple[Tag, Optional[str], bool]:
     # Document dates in the headline can precede the posting date by years.
     for card in link.find_parents(["article", "div", "li"], limit=4):
         # A thumbnail and its headline can link to the same article.
@@ -214,8 +211,8 @@ def appraisal_listing_date(link: Tag) -> tuple[Tag, Optional[str]]:
                 continue
             text = clean_text(node.get_text(" "))
             if DATE_PATTERN.fullmatch(text):
-                return card, format_datetime(text)
-    return link, None
+                return card, format_datetime(text), bool(explicit_timestamp(text))
+    return link, None, False
 
 
 def extract_listing_summary(node: Tag, title: str) -> str:
@@ -245,10 +242,11 @@ def extract_listing_articles(html: str, category_url: str) -> list[ParsedArticle
             continue
 
         if is_appraisal_category(category_url):
-            container, published_at = appraisal_listing_date(link)
+            container, published_at, known = appraisal_listing_date(link)
         else:
             container = find_article_container(link)
             published_at = extract_listing_date(container)
+            known = None
         if not published_at:
             continue
 
@@ -260,6 +258,7 @@ def extract_listing_articles(html: str, category_url: str) -> list[ParsedArticle
                 url=url,
                 source=SOURCE_NAME,
                 published_at=published_at,
+                publication_time_known=known,
                 summary_raw=extract_listing_summary(container, title),
                 category_url=category_url,
             )
@@ -386,9 +385,11 @@ def appraisal_downloads(soup: BeautifulSoup, article_url: str) -> list[str]:
 def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
     soup = BeautifulSoup(html, "html.parser")
 
+    source_time = html_publication_time(soup, ".otime, .detail-time, .article-date, .publish-date")
     if is_appraisal_category(fallback.category_url):
         if not soup.select_one("h1, #noi-dung-chi-tiet-tin, [data-role='content'], .file-dinhkem"):
             raise ValueError("Missing MOJ appraisal detail")
+        source_time = source_time or fallback.posting_time()
         posted = soup.select_one(".otime")
         title = extract_title(soup) or fallback.title
         return ParsedArticle(
@@ -396,17 +397,22 @@ def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
             url=fallback.url,
             source=SOURCE_NAME,
             published_at=(format_datetime(posted.get_text(" ")) if posted else None) or fallback.published_at,
+            source_published_at=source_time,
+            publication_time_known=bool(source_time),
             summary_raw=appraisal_description(soup) or fallback.summary_raw or title,
             category_url=fallback.category_url,
             download_urls=appraisal_downloads(soup, fallback.url),
         )
 
+    source_time = source_time or explicit_timestamp(fallback.published_at)
     return ParsedArticle(
         title=extract_title(soup) or fallback.title,
         url=fallback.url,
         source=SOURCE_NAME,
         published_at=(fallback.published_at if len(fallback.published_at or "") == 10
                       else extract_published_at(soup) or fallback.published_at),
+        source_published_at=source_time,
+        publication_time_known=bool(source_time),
         summary_raw=extract_summary(soup) or fallback.summary_raw,
         category_url=fallback.category_url,
     )
@@ -543,11 +549,7 @@ def extract_next_listing_url(
 
 def article_to_json_dict(article: ParsedArticle) -> dict:
     return {
-        "title": article.title,
-        "url": article.url,
-        "source": article.source,
-        "published_at": article.published_at,
-        "summary_raw": article.summary_raw,
+        **base_fields(article),
         "category_url": article.category_url,
         **({"download_urls": article.download_urls} if article.download_urls else {}),
     }

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -15,6 +16,7 @@ import requests
 
 from crawlers.common.dates import publication_time
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
+from crawlers.common.models import ParsedArticle as BaseArticle, article_to_json_dict as base_fields
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -46,28 +48,12 @@ HEADERS = {
     ),
 }
 
-# Cookie này lấy từ curl user cung cấp. Nếu hết hạn, chạy lại với cookie mới bằng --cookie "...".
-DEFAULT_COOKIE = (
-    "visid_incap_3245975=Qmavt10tSoWcs0HFCdIPvp79L2oAAAAAQUIPAAAAAAAR7+kev6zh72/VXj0RtRtH; "
-    "incap_ses_445_3245975=FROSXPSaiwW4zCcAaPUsBp79L2oAAAAAvPD03bATxWaanNTj25/4zQ==; "
-    "visid_incap_3244786=hN9tsAXqS5iN4AwN6iQKvKD9L2oAAAAAQUIPAAAAAACIQBx8h+p7DnVr40dUgM6H; "
-    "incap_ses_310_3244786=rv7+bwQKnVQndAfi8ldNBKH9L2oAAAAABdpKUCG58Ap+q9rOCEVqJg==; "
-    "_ga=GA1.1.956250340.1781530018; "
-    "incap_ses_310_3245975=zbhEKdxTVSXEOgvi8ldNBGYBMGoAAAAAkdQ3D4RnDVnfMELuWwwcGw==; "
-    "_ga_P7QQZWHF3X=GS2.1.s1781530018$o1$g1$t1781531298$j60$l0$h0"
-)
-
 REQUEST_TIMEOUT = 25
 POLITE_DELAY_SECONDS = 0.6
 
 
 @dataclass
-class ParsedArticle:
-    title: str
-    url: str
-    source: str
-    published_at: Optional[str]
-    summary_raw: str
+class ParsedArticle(BaseArticle):
     category_id: int
     download_urls: list[str] = field(default_factory=list)
 
@@ -223,27 +209,14 @@ def parse_article_record(record: dict[str, Any], category_id: int) -> ParsedArti
         )
     )
     is_draft = category_id == DRAFT_DOCUMENT_CATEGORY_ID
-    published_at = format_datetime(
-        first_present(
-            record,
-            [
-                "publishedAt",
-                "published_at",
-                "publishDate",
-                "publish_date",
-                "publishedDate",
-                "published_date",
-                "createdAt",
-                "created_at",
-                "createdDate",
-                "created_date",
-                "date",
-                "displayDate",
-                "display_date",
-                *(["consultationStart"] if is_draft else []),
-            ],
-        )
-    )
+    published = first_present(record, [
+        "publishedAt", "published_at", "publishDate", "publish_date", "publishedDate", "published_date",
+    ])
+    fallback = first_present(record, [
+        "createdAt", "created_at", "createdDate", "created_date", "date", "displayDate", "display_date",
+        *(["consultationStart"] if is_draft else []),
+    ])
+    published_at = format_datetime(published if published is not None else fallback)
 
     slug = clean_text(record.get("slug"))
     url = build_article_url(record)
@@ -259,6 +232,7 @@ def parse_article_record(record: dict[str, Any], category_id: int) -> ParsedArti
         download_urls=files,
         source=SOURCE_NAME,
         published_at=published_at,
+        publication_time_known=published is not None and ":" in (published_at or ""),
         summary_raw=summary_raw,
         category_id=category_id,
     )
@@ -298,11 +272,7 @@ def is_within_days(published_at: Optional[str], days: Optional[int]) -> bool:
 
 def article_to_json_dict(article: ParsedArticle) -> dict[str, Any]:
     return {
-        "title": article.title,
-        "url": article.url,
-        "source": article.source,
-        "published_at": article.published_at,
-        "summary_raw": article.summary_raw,
+        **base_fields(article),
         "category_id": article.category_id,
         **({"download_urls": article.download_urls} if article.download_urls else {}),
     }
@@ -370,7 +340,7 @@ def crawl_bo_cong_an(
     filter_relevant: bool = True,
     require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
-    cookie: Optional[str] = DEFAULT_COOKIE,
+    cookie: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """
     Main function để đưa vào hệ thống.
@@ -578,8 +548,8 @@ def main() -> None:
     parser.add_argument(
         "--cookie",
         type=str,
-        default=DEFAULT_COOKIE,
-        help="Cookie lấy từ browser/curl. Nếu cookie default hết hạn thì paste cookie mới vào đây.",
+        default=os.getenv("BOCONGAN_COOKIE"),
+        help="Cookie tùy chọn. Có thể cấu hình qua biến môi trường BOCONGAN_COOKIE.",
     )
     parser.add_argument(
         "--output",

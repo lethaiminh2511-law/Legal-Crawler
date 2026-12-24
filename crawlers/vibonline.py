@@ -15,8 +15,9 @@ import requests
 import urllib3
 from bs4 import BeautifulSoup
 
-from crawlers.common.dates import publication_time
+from crawlers.common.dates import explicit_timestamp, html_publication_time, publication_time
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
+from crawlers.common.models import ParsedArticle as BaseArticle, article_to_json_dict as base_fields
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -47,12 +48,7 @@ DEFAULT_VERIFY_SSL = False
 
 
 @dataclass
-class ParsedArticle:
-    title: str
-    url: str
-    source: str
-    published_at: Optional[str]
-    summary_raw: str
+class ParsedArticle(BaseArticle):
     status: str = ""
     document_type: str = ""
     attachment_count: Optional[int] = None
@@ -173,12 +169,15 @@ def extract_listing_articles(html: str) -> list[ParsedArticle]:
         if count_match:
             attachment_count = int(count_match.group(0))
 
+        posted = explicit_timestamp(date_text)
         articles.append(
             ParsedArticle(
                 title=title,
                 url=urljoin(BASE_SITE_URL, href),
                 source=agency,
                 published_at=format_datetime(date_text),
+                source_published_at=posted,
+                publication_time_known=bool(posted),
                 summary_raw=summary,
                 attachment_count=attachment_count,
             )
@@ -281,11 +280,14 @@ def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
     if file_items:
         attachment_count = len(file_items)
 
+    posted = html_publication_time(soup, ".draf-detail-tool p") or fallback.posting_time()
     return ParsedArticle(
         title=extract_title(soup) or fallback.title,
         url=fallback.url,
         source=agency or fallback.source,
         published_at=extract_published_at(soup) or fallback.published_at,
+        source_published_at=posted,
+        publication_time_known=bool(posted),
         summary_raw=extract_summary(soup) or fallback.summary_raw,
         status=extract_labeled_value(soup, "Trạng thái") or fallback.status,
         document_type=(
@@ -347,11 +349,7 @@ def is_older_than_window(article: ParsedArticle, start_date: Optional[date]) -> 
 
 def article_to_json_dict(article: ParsedArticle) -> dict:
     return {
-        "title": article.title,
-        "url": article.url,
-        "published_at": article.published_at,
-        "summary_raw": article.summary_raw,
-        "source": article.source,
+        **base_fields(article),
         "status": article.status,
         "document_type": article.document_type,
         "attachment_count": article.attachment_count,

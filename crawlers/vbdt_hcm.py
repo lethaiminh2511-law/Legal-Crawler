@@ -266,6 +266,7 @@ def article_to_json_dict(article: ParsedArticle) -> dict[str, Any]:
         # This feed uses the issuing agency as its source and searches that field.
         "issuing_agency": article.source,
         "published_at": article.published_at,
+        "publication_time_known": False,  # ngaySua is the last edit, not the posting time.
         "summary_raw": article.summary_raw,
     }
 

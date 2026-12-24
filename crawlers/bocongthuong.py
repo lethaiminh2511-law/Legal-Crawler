@@ -14,7 +14,9 @@ from zoneinfo import ZoneInfo
 import requests
 from bs4 import BeautifulSoup
 
+from crawlers.common.dates import explicit_timestamp, html_publication_time
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
+from crawlers.common.models import ParsedArticle, article_to_json_dict
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
@@ -50,15 +52,6 @@ HEADERS = {
 
 REQUEST_TIMEOUT = 25
 POLITE_DELAY_SECONDS = 0.8
-
-
-@dataclass
-class ParsedArticle:
-    title: str
-    url: str
-    source: str
-    published_at: Optional[str]
-    summary_raw: str
 
 
 @dataclass(frozen=True)
@@ -292,12 +285,16 @@ def extract_listing_articles(html: str) -> list[ParsedArticle]:
             date_text = clean_text(date_node.get_text(" ") if date_node else "")
             summary = clean_text(summary_node.get_text(" ") if summary_node else "")
 
+        posted = None if cells else explicit_timestamp(date_text)
         articles.append(
             ParsedArticle(
                 title=title,
                 url=urljoin(BASE_SITE_URL, href.lstrip("/")),
                 source=SOURCE_NAME,
                 published_at=format_datetime(date_text),
+                # Document tables show the issue date. News cards carry posting times.
+                source_published_at=posted,
+                publication_time_known=bool(posted),
                 summary_raw=summary,
             )
         )
@@ -357,6 +354,7 @@ def extract_draft_listing_articles(html: str) -> list[ParsedArticle]:
                 url=urljoin(BASE_SITE_URL, href.lstrip("/")),
                 source=SOURCE_NAME,
                 published_at=published_at,
+                publication_time_known=False,  # Ngày bắt đầu lấy ý kiến
                 summary_raw=summary,
             )
         )
@@ -421,12 +419,15 @@ def extract_summary(soup: BeautifulSoup) -> str:
 
 def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
     soup = BeautifulSoup(html, "html.parser")
+    posted = html_publication_time(soup, ".article-date, .publish-time") or fallback.posting_time()
 
     return ParsedArticle(
         title=extract_title(soup) or fallback.title,
         url=fallback.url,
         source=SOURCE_NAME,
         published_at=extract_published_at(soup) or fallback.published_at,
+        source_published_at=posted,
+        publication_time_known=bool(posted),
         summary_raw=extract_summary(soup) or fallback.summary_raw,
     )
 
@@ -480,16 +481,6 @@ def is_older_than_window(published_at: Optional[str], days: Optional[int]) -> bo
         return False
 
     return parsed.date() < start_date
-
-
-def article_to_json_dict(article: ParsedArticle) -> dict:
-    return {
-        "title": article.title,
-        "url": article.url,
-        "source": article.source,
-        "published_at": article.published_at,
-        "summary_raw": article.summary_raw,
-    }
 
 
 def crawl_bo_cong_thuong(

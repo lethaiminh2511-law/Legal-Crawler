@@ -5,7 +5,7 @@ import logging
 import os
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, time, timedelta
 from time import monotonic, sleep
 from pathlib import Path
@@ -17,6 +17,7 @@ import requests
 from dotenv import load_dotenv
 
 import legal_ai
+from crawlers.common.dates import explicit_timestamp
 from crawlers.common.keywords import is_relevant_text
 from crawlers.common.priority import file_topics, is_vib_draft
 from crawlers.common.tracking import document_key, is_calendar_item
@@ -39,6 +40,7 @@ APPRAISAL_HISTORY = Path(".state/moj_alerts.sqlite3")
 IDLE_BETWEEN_MESSAGES = 1
 STARTUP_WAIT_SECONDS = 30
 STARTUP_POLL_SECONDS = 3
+AI_FALLBACK_EXIT = 3
 
 WINDOWS = {
     "morning": (time(22, 0), time(10, 0)),
@@ -197,6 +199,11 @@ class WhatsAppBatch:
     """Wait at most once per batch. A queue retry must recheck its row under lock."""
     waited: bool = False
     blocked: bool = False
+    reviews: legal_ai.InlineReviews = field(default_factory=legal_ai.InlineReviews)
+
+    def prepare(self, item, *, cached_only=False):
+        # OpenAI must never hold up another worker's SQLite delivery transaction.
+        return article_text(item, self.reviews.get(item, cached_only=cached_only))
 
     def recover(self):
         if not self.waited:
@@ -324,83 +331,71 @@ def filter_items_by_window(items: List[Dict], window: str, now: Optional[datetim
     return selected
 
 
-def format_crawled_item(item: Dict) -> str:
-    """
-    Format một bài đã crawl thành message ngắn để gửi WhatsApp.
-    """
-    queue_analysis(item)
-    return article_text(item)
+def publication_label(item):
+    """The date used for scheduling can be synthetic or a document issue date."""
+    source_time = item.get("source_published_at")
+    known = item.get("publication_time_known")
+    if known is None and source_time:
+        known = True
+    unknown = "📅 *Tin mới*"
+    if known is False or (known is None and item.get("date_only")):
+        return unknown
+    stamp = explicit_timestamp(source_time or item.get("published_at"))
+    if not stamp:
+        return unknown
+    posted = datetime.strptime(stamp, "%Y-%m-%d %H:%M")
+    # Old document feeds padded day-only values to midnight. Explicit midnight
+    # from a timed feed, or an identified publication timestamp, is legitimate.
+    if known is None and posted.time() == time.min and (is_appraisal(item) or is_calendar_item(item)):
+        return unknown
+    return posted.strftime("📅 *Thời gian đăng:* %H:%M ngày %d/%m/%Y")
 
 
-def queue_analysis(item):
-    return item.get("_ai_excerpt_id") or legal_ai.enqueue(item)
-
-
-def article_text(item):
-    title = (item.get("title", "") or "").strip()
-    source = (item.get("source", "") or "").strip()
-    published_at = (item.get("published_at", "") or "").strip()
-    summary = (item.get("summary_raw", "") or "").strip()
-    url = (item.get("url", "") or "").strip()
-
+def article_text(item, review=None):
+    title = (item.get("title") or "").strip()
+    source = (item.get("source") or "").strip()
+    summary = (item.get("summary_raw") or "").strip()
+    url = (item.get("url") or "").strip()
     topics = file_topics(item)
-    if is_appraisal(item) or is_calendar_item(item) or topics:
-        posted = parse_published_at(published_at)
-        fmt = "%d/%m/%Y" if is_appraisal(item) or is_calendar_item(item) else "%d/%m/%Y %H:%M"
-        date_label = posted.strftime(fmt) if posted else published_at
-        description = summary or title
-        same = title.rstrip(".") == description.rstrip(".")
-        heading = "Tài liệu thẩm định" if is_appraisal(item) and same else title
-        sections = [
-            f"📰 *{heading}*",
-            f"🏛️ {source}" + (f"\n📅 {date_label}" if date_label else ""),
-        ]
-        if heading.rstrip(".") != description.rstrip("."):
-            sections.append(description)
-        if topics:
-            evidence = item["attachment_match"]
-            member = evidence["file"].rsplit(" / ", 1)[-1]
-            filename = " ".join(member.split()).replace("*", "").replace("`", "")[-140:]
-            label = ", ".join(topics[:6])
-            if len(topics) > 6:
-                label += f" (+{len(topics)-6})"
-            sections.append(f"🔎 *Khớp trong tệp*\n{filename}\n{label}")
-        downloads = item.get("download_urls") or item.get("attachment_urls")
-        if topics:
-            downloads = [evidence["url"], *(downloads or [])]
-        if downloads:
-            links = [link for link in dict.fromkeys(downloads) if link not in description]
-            if links:
-                sections.append("📎 *Tải xuống*\n" + "\n".join(links))
-        sections.append(f"🔗 *Chi tiết*\n{url}")
-        return "\n\n".join(sections)
+    document = is_appraisal(item) or is_calendar_item(item) or bool(topics)
+    description = summary or title
+    same = title.rstrip(".") == description.rstrip(".")
+    heading = "Tài liệu thẩm định" if not review and is_appraisal(item) and same else title
+    metadata = [f"🏛️ *Nguồn:* {source}"] if source else []
+    metadata.append(publication_label(item))
+    sections = [f"📰 *{heading}*", "\n".join(metadata)]
+    if review:
+        sections.append(review)
+    elif not document and summary:
+        sections.append("📝 *Tóm tắt*\n" + summary)
+    elif document and heading.rstrip(".") != description.rstrip("."):
+        sections.append(description)
 
-    return (
-        f"📰 *{title}*\n\n"
-        f"🏛️ *Nguồn:* {source}\n"
-        f"📅 *Thời gian:* {published_at}\n\n"
-        f"📝 *Tóm tắt*\n"
-        f"{summary}\n\n"
-        f"🔗 *Chi tiết:*\n{url}"
-    )
+    downloads = item.get("download_urls") or item.get("attachment_urls") or []
+    if topics:
+        evidence = item["attachment_match"]
+        member = evidence["file"].rsplit(" / ", 1)[-1]
+        filename = " ".join(member.split()).replace("*", "").replace("`", "")[-140:]
+        label = ", ".join(topics[:6])
+        if len(topics) > 6:
+            label += f" (+{len(topics)-6})"
+        sections.append(f"🔎 *Khớp trong tệp*\n{filename}\n{label}")
+        downloads = [evidence["url"], *downloads]
+    links = [link for link in dict.fromkeys(downloads) if link != url and (review or link not in description)]
+    if links:
+        sections.append("📎 *Tải xuống*\n" + "\n".join(links))
+    if url:
+        sections.append(f"🔗 *Chi tiết*\n{url}")
+    return "\n\n".join(sections)
+
+
+def format_crawled_item(item: Dict) -> str:
+    """Preview one alert without calling OpenAI."""
+    return WhatsAppBatch().prepare(item, cached_only=True)
 
 
 def format_crawled_items(items: List[Dict]) -> List[str]:
-    """
-    Trả về danh sách message, mỗi bài một message.
-    """
-    if not items:
-        return []
-
     return [format_crawled_item(item) for item in items]
-
-
-def send_article(item, name, channel):
-    uid = queue_analysis(item)
-    sent = try_send(article_text(item), name, channel)
-    if sent:
-        legal_ai.register_delivery(uid, item.get("url"), channel)
-    return sent
 
 
 def matches_appraisal(item):
@@ -478,17 +473,25 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, 
             for (url,) in pending:
                 if url not in by_url:
                     continue
+                if not batch.blocked:
+                    try:
+                        message = batch.prepare(by_url[url], cached_only=retry_only)
+                    except legal_ai.ReviewInProgress:
+                        report.deferred += 1
+                        continue
                 # The digest and the five-minute poll may run together. Recheck
                 # under a write lock, released on success, failure or process exit.
                 while not batch.blocked:
                     with db:
                         db.execute("BEGIN IMMEDIATE")
-                        if not db.execute(
-                            "SELECT 1 FROM alerts WHERE channel = ? AND url = ? AND status = 'pending'",
+                        current = db.execute(
+                            "SELECT payload FROM alerts JOIN pending_items USING (url) "
+                            "WHERE channel=? AND url=? AND status='pending'",
                             (channel_id, url),
-                        ).fetchone():
+                        ).fetchone()
+                        if not current or json.loads(current[0]) != by_url[url]:
                             break
-                        sent = send_article(by_url[url], channel_type, channel_id)
+                        sent = try_send(message, channel_type, channel_id)
                         if sent:
                             db.execute("UPDATE alerts SET status='sent' WHERE channel=? AND url=?", (channel_id, url))
                     if sent is not None:
@@ -529,7 +532,7 @@ def delivery_key(item: dict) -> str:
 
 
 def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *,
-                         discovered=False, batch=None) -> DeliveryReport:
+                         discovered=False, batch=None, retry_only=False) -> DeliveryReport:
     """Only the scheduled digest can add regular timed news. Any poll can retry it."""
     report = DeliveryReport()
     batch = batch or WhatsAppBatch()
@@ -562,21 +565,28 @@ def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *,
                 "SELECT COUNT(*) FROM deliveries WHERE channel=? AND payload IS NOT NULL AND retry_after>?",
                 (channel, now.timestamp()),
             ).fetchone()[0]
-            due = db.execute("SELECT doc FROM deliveries WHERE channel=? AND payload IS NOT NULL "
+            due = db.execute("SELECT doc,payload FROM deliveries WHERE channel=? AND payload IS NOT NULL "
                              "AND retry_after<=? ORDER BY rowid", (channel, now.timestamp())).fetchall()
-            for (doc,) in due:
+            for doc, payload in due:
+                item = json.loads(payload)
+                eligible = matches_feed_topic(item)
+                if eligible and not batch.blocked:
+                    try:
+                        message = batch.prepare(item, cached_only=retry_only)
+                    except legal_ai.ReviewInProgress:
+                        report.deferred += 1
+                        continue
                 while not batch.blocked:
                     with db:
                         db.execute("BEGIN IMMEDIATE")
                         row = db.execute("SELECT payload FROM deliveries WHERE channel=? AND doc=? AND retry_after<=?",
                                          (channel, doc, now.timestamp())).fetchone()
-                        if not row or not row[0]:
+                        if not row or row[0] != payload:
                             break
-                        item = json.loads(row[0])
-                        if not matches_feed_topic(item):
+                        if not eligible:
                             db.execute("DELETE FROM deliveries WHERE channel=? AND doc=?", (channel, doc))
                             break
-                        sent = send_article(item, name, channel)
+                        sent = try_send(message, name, channel)
                         if sent:
                             db.execute("UPDATE deliveries SET payload=NULL WHERE channel=? AND doc=?", (channel, doc))
                         elif sent is False:
@@ -611,7 +621,7 @@ def send_crawled_info_to_whatsapp(
         report = send_appraisal_alerts(appraisals, history_path, now, retry_only=retry_only, batch=batch)
     others = [item for item in items if not is_appraisal(item)]
     if others or history_path.with_name("date_alerts.sqlite3").exists():
-        queued = send_calendar_alerts(others, history_path.parent, now, batch=batch)
+        queued = send_calendar_alerts(others, history_path.parent, now, batch=batch, retry_only=retry_only)
         report.sent += queued.sent
         report.failed += queued.failed
         report.deferred += queued.deferred
@@ -650,8 +660,10 @@ def main(argv=None) -> int:
     crawled_items = filter_items_by_window(crawled_items, selected_window, now)
     print(f"Selected {len(crawled_items)} item(s) for {selected_window} WhatsApp window.", flush=True)
 
-    report = send_crawled_info_to_whatsapp(crawled_items, now=now)
-    return report.exit_code()
+    batch = WhatsAppBatch()
+    report = send_crawled_info_to_whatsapp(crawled_items, now=now, batch=batch)
+    ai_code = batch.reviews.exit_code() if legal_ai.publishing() else 0
+    return report.exit_code() or (AI_FALLBACK_EXIT if ai_code else 0)
 
 
 if __name__ == "__main__":
