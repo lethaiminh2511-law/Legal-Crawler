@@ -203,8 +203,12 @@ class WhatsAppBatch:
     reviews: legal_ai.InlineReviews = field(default_factory=legal_ai.InlineReviews)
 
     def prepare(self, item, *, cached_only=False):
+        return self.prepare_delivery(item, cached_only=cached_only)[0]
+
+    def prepare_delivery(self, item, *, cached_only=False):
         # OpenAI must never hold up another worker's SQLite delivery transaction.
-        return article_text(item, self.reviews.get(item, cached_only=cached_only))
+        review, analysis = self.reviews.for_delivery(item, cached_only=cached_only)
+        return article_text(item, review), analysis
 
     def recover(self):
         if not self.waited:
@@ -446,6 +450,15 @@ def format_crawled_items(items: List[Dict]) -> List[str]:
     return [format_crawled_item(item) for item in items]
 
 
+def record_weekly(item, analysis, name, channel, state_dir):
+    # A digest failure must not cause the original alert to be repeated.
+    try:
+        from weekly_digest import record
+        record(item, analysis, name, channel, state_dir=state_dir)
+    except Exception:
+        logging.exception("Không ghi được điểm tin tuần. Cảnh báo gốc đã gửi thành công.")
+
+
 def matches_appraisal(item):
     return matches_appraisal_keywords(item.get("title", ""), item.get("summary_raw", "")) or bool(file_topics(item))
 
@@ -523,7 +536,7 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, 
                     continue
                 if not batch.blocked:
                     try:
-                        message = batch.prepare(by_url[url], cached_only=retry_only)
+                        message, analysis = batch.prepare_delivery(by_url[url], cached_only=retry_only)
                     except legal_ai.ReviewInProgress:
                         report.deferred += 1
                         continue
@@ -543,6 +556,8 @@ def send_appraisal_alerts(items: List[Dict], history_path: Path, now: datetime, 
                         if sent:
                             db.execute("UPDATE alerts SET status='sent' WHERE channel=? AND url=?", (channel_id, url))
                     if sent is not None:
+                        if sent:
+                            record_weekly(by_url[url], analysis, channel_type, channel_id, history_path.parent)
                         report.record(sent)
                         sleep(IDLE_BETWEEN_MESSAGES)
                         break
@@ -620,7 +635,7 @@ def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *,
                 eligible = matches_feed_topic(item)
                 if eligible and not batch.blocked:
                     try:
-                        message = batch.prepare(item, cached_only=retry_only)
+                        message, analysis = batch.prepare_delivery(item, cached_only=retry_only)
                     except legal_ai.ReviewInProgress:
                         report.deferred += 1
                         continue
@@ -641,6 +656,8 @@ def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *,
                             db.execute("UPDATE deliveries SET retry_after=? WHERE channel=? AND doc=?",
                                        (int(now.timestamp()) + 240, channel, doc))
                     if sent is not None:
+                        if sent:
+                            record_weekly(item, analysis, name, channel, state_dir)
                         report.record(sent)
                         sleep(IDLE_BETWEEN_MESSAGES)
                         break

@@ -257,13 +257,17 @@ class InlineReviews:
         self.results = {}
 
     def get(self, item, *, cached_only=False):
+        return self.for_delivery(item, cached_only=cached_only)[0]
+
+    def for_delivery(self, item, *, cached_only=False):
+        """Keep the rendered text and the corresponding verified result together."""
         uid = item.get("_ai_excerpt_id") or enqueue(item)
         if not publishing() or not uid:
-            return None
+            return None, None
         target = (uid, item.get("url"))
         if target in self.results:
             return self.results[target]
-        text = None
+        text = analysis = None
         try:
             _, key = read_config()
             with closing(connect()) as db:
@@ -275,7 +279,9 @@ class InlineReviews:
                 if row and row[0] == "processing" and row[2] > time.time():
                     raise ReviewInProgress
                 if row and row[0] == "ready":
-                    text = vietnamese_review(json.loads(row[1]))
+                    result = json.loads(row[1])
+                    text = vietnamese_review(result)
+                    analysis = result
         except ReviewInProgress:
             raise
         except ConfigError as exc:
@@ -284,11 +290,11 @@ class InlineReviews:
         except Exception as exc:
             self.stats.errors += 1
             logging.warning("AI unavailable (%s), using source summary", type(exc).__name__)
-        self.results[target] = text
-        return text
+        self.results[target] = (text, analysis)
+        return self.results[target]
 
     def exit_code(self):
-        used = sum(bool(text) for text in self.results.values())
+        used = sum(bool(text) for text, _ in self.results.values())
         print(f"AI reviews: ready={self.stats.ready} cached={used - self.stats.ready} "
               f"fallback={len(self.results) - used} errors={self.stats.errors}", flush=True)
         if self.stats.quota_reached:

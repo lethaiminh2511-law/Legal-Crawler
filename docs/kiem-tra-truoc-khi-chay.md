@@ -76,3 +76,15 @@ hàng chờ. Không xóa `.state` khi cập nhật.
 
 Các tệp đầu vào chuẩn là `*_articles.json` và `moj_appraisals.json`. Nếu có
 nguồn tự viết với tên khác, đối chiếu tên đầu ra trước khi dùng bản này.
+
+## Kiểm tra điểm tin Chủ nhật
+
+Bản này đã tích hợp chức năng điểm tin của PR #9 tại `7076a6c` với luồng gửi
+của PR #8. Không chép đè bộ gửi hoặc lịch cũ của PR #9 lên bản này.
+
+Bộ kiểm thử dựng lại các mốc 22h59, 23h00, 23h05 và 00h00 theo giờ Việt Nam.
+Chỉ ghi nhận bài gửi thành công trên kênh được chọn. Điểm tin dùng phần tóm tắt
+và tác động đã công khai, không tạo thêm lượt phân tích. Nếu WhatsApp trả
+`422 STARTING`, lịch kiểm tra lại sau 5 phút, tối đa 3 lần gửi trong khung giờ.
+Nếu mất phản hồi sau khi đã gửi yêu cầu, kiểm tra trạng thái `check` trước khi
+thao tác. Xem [hướng dẫn điểm tin](weekly-digest.md) về lịch và thời điểm bắt đầu ghi nhận.
