@@ -5,6 +5,7 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import chdir, closing, redirect_stdout
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -62,8 +63,12 @@ class WhatsAppDeliveryTest(unittest.TestCase):
         # date_watch can recover even when the JSON was overwritten and the window closed.
         recovered = sender.send_calendar_alerts([], self.history.parent, NOW + timedelta(minutes=5), discovered=True)
         self.assertEqual(recovered.sent, 6)
-        self.digest(ARTICLES, NOW + timedelta(minutes=10))
         self.assertEqual(self.post.call_count, 12)
+        self.post.reset_mock()
+        self.digest(ARTICLES, NOW + timedelta(minutes=10))
+        self.post.assert_called_once()
+        self.assertEqual(self.post.call_args.kwargs["json"]["chatId"], "b@newsletter")
+        self.assertEqual(self.post.call_args.kwargs["json"]["text"], "Không có thông tin mới được crawl.")
         with closing(sqlite3.connect(self.history.parent / "date_alerts.sqlite3")) as db:
             self.assertEqual(db.execute("SELECT COUNT(*), COUNT(payload) FROM deliveries").fetchone(), (6, 0))
 
@@ -233,12 +238,76 @@ class WhatsAppDeliveryTest(unittest.TestCase):
         self.post.return_value = response(id="m", ack=0, ackName="PENDING")
         self.assertTrue(sender.try_send("secret", "test", "private"))
 
+    def test_only_test_gets_one_empty_notice_per_window_after_filtering_or_dedup(self):
+        from crawlers.moj import APPRAISAL_URL
+
+        old = dict(ARTICLES[0], category_url=APPRAISAL_URL, published_at="2026-12-22 00:00")
+        day = dict(ARTICLES[1], published_at="2026-12-23")
+        irrelevant = dict(ARTICLES[2], title="Lịch họp", published_at="2026-12-23 16:00")
+        with chdir(self.folder), patch.object(sender, "load_crawled_items") as load, \
+                patch.object(sender, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = NOW
+            load.return_value = [day, old]
+            self.assertEqual(sender.main(["--window", "morning"]), 0)
+            self.assertEqual(self.post.call_count, 2)
+            self.post.reset_mock()
+            # Same window, no repeat of the article or a misleading empty status.
+            self.assertEqual(sender.main(["--window", "morning"]), 0)
+            self.post.assert_not_called()
+            for window, rows in (("midday", [day, old]), ("afternoon", [irrelevant]), ("evening", [])):
+                load.return_value = rows
+                for _ in range(2):
+                    self.assertEqual(sender.main(["--window", window]), 0)
+                self.post.assert_called_once()
+                payload = self.post.call_args.kwargs["json"]
+                self.assertEqual(payload["chatId"], "b@newsletter")
+                self.assertEqual(payload["text"], "Không có thông tin mới được crawl.")
+                self.post.reset_mock()
+            clock.now.return_value = NOW + timedelta(days=1)
+            self.assertEqual(sender.main(["--window", "evening"]), 0)
+            self.post.assert_called_once()
+
+    def test_overlapping_empty_digests_share_one_test_notification(self):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(self.digest, [[], []]))
+        self.assertEqual(sum(report.sent for report in results), 1)
+        self.post.assert_called_once()
+        self.assertEqual(self.post.call_args.kwargs["json"]["chatId"], "b@newsletter")
+
+    def test_starting_does_not_consume_the_empty_notice_for_this_window(self):
+        self.post.side_effect = [response(422, status="STARTING"), response(id="ok")]
+        with patch.object(sender, "wait_for_waha", return_value=False):
+            self.assertEqual(self.digest([]).exit_code(), 1)
+        self.assertEqual(self.digest([]).sent, 1)
+        self.assertEqual(self.digest([]).sent, 0)
+        self.assertEqual(self.post.call_count, 2)
+        self.assertEqual(self.post.call_args_list[0], self.post.call_args_list[1])
+        self.assertEqual(self.post.call_args.kwargs["json"]["chatId"], "b@newsletter")
+
+    def test_no_empty_status_on_recovery_or_when_test_is_missing(self):
+        with chdir(self.folder):
+            self.assertEqual(main.main(retry_pending=True), 0)
+        for channels in ({"main": "M", "archive": "A"}, {"main": "M", "test": "M"}):
+            with patch.object(sender, "CHANNELS", channels):
+                self.digest([])
+        self.post.assert_not_called()
+
+    def test_empty_status_does_not_suppress_late_articles_or_hide_failures(self):
+        self.post.side_effect = [response(503), response(id="ok"), response(id="a"), response(id="b")]
+        self.assertEqual(self.digest([]).failed, 1)
+        self.assertEqual(self.digest([]).sent, 1)
+        self.assertEqual(self.digest([]).sent, 0)
+        self.assertEqual(self.digest(ARTICLES[:1]).sent, 2)
+        self.assertEqual([call.kwargs["json"]["chatId"] for call in self.post.call_args_list],
+                         ["b@newsletter", "b@newsletter", "a@newsletter", "b@newsletter"])
+
     def test_successful_cli_run_and_failed_empty_feed_notification(self):
         with chdir(self.folder), patch.object(sender, "load_crawled_items", return_value=ARTICLES) as load, \
                 patch.object(sender, "datetime", wraps=datetime) as clock, redirect_stdout(io.StringIO()) as log:
             clock.now.return_value = NOW
             self.assertEqual(sender.main([]), 0)
             self.assertIn("sent=6 failed=0 deferred=0", log.getvalue())
+            clock.now.return_value = NOW + timedelta(hours=2)
             load.return_value = []
             self.post.side_effect = requests.Timeout()
             self.assertEqual(sender.main([]), 1)

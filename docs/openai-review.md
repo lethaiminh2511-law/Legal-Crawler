@@ -66,6 +66,20 @@ Bot không đọc lại toàn bộ hồ sơ, không rà soát tin đã bị lọ
    ghi quá 30 ngày khi xử lý hàng đợi. Quản lý tệp và bản sao lưu riêng khi ngừng
    triển khai. Đặt `LEGAL_AI_ENABLED=0` để tắt AI trong các lần chạy tiếp theo.
 
+## Thông báo khi không có tin mới
+
+Mỗi khung sáng, trưa, chiều và tối, nếu sau khi lọc và loại trùng không còn
+bài để gửi, bot gửi **“Không có thông tin mới được crawl.”** riêng cho kênh
+`test`. Điều này áp dụng cả khi các lịch quét nhanh đã gửi hết các bài trước đó.
+Dòng `Selected` đếm bài trước bước loại trùng. Dòng `WhatsApp test empty notice`
+cho biết khung giờ và kết quả gửi thông báo.
+
+Bot không báo trống khi có lượt gửi lỗi hoặc đang chờ. Các lịch quét nhanh
+và `--retry-pending` không tạo thông báo này. Bot ghi nhận từng khung theo
+ngày Việt Nam tại `.state/test_digests.sqlite3`. Chạy lại cùng khung sẽ không
+báo trống lần nữa nếu đã gửi bài hoặc thông báo thành công. Nếu thông báo lỗi,
+có thể chạy lại cùng khung. Bài mới đến muộn vẫn được gửi bình thường.
+
 ## Khi không nhận được tin trên WhatsApp
 
 Trên máy chủ, dùng cùng tài khoản và cấu hình với cron. Lệnh này chỉ đọc trạng

@@ -607,9 +607,41 @@ def send_calendar_alerts(items: List[Dict], state_dir: Path, now: datetime, *,
     return report
 
 
+def finish_digest(report: DeliveryReport, batch: WhatsAppBatch, state_dir: Path,
+                  now: datetime, window: str) -> None:
+    """A scheduled window gets articles or a single test-only empty notice."""
+    channel = CHANNELS.get("test")
+    if not channel or channel == CHANNELS.get("main"):
+        return
+    if not report.sent and (report.failed or report.deferred):
+        return
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=VN_TZ)
+    day = now.astimezone(VN_TZ).date().isoformat()
+    window = resolve_window(window, now)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    # Serialize concurrent digests separately from both article queues so a
+    # slow WAHA session cannot block the fast watchers or late articles.
+    with closing(sqlite3.connect(state_dir / "test_digests.sqlite3", timeout=90)) as db, db:
+        db.execute("""CREATE TABLE IF NOT EXISTS completed (
+            channel TEXT, day TEXT, window TEXT, PRIMARY KEY(channel, day, window))""")
+        first = db.execute("INSERT OR IGNORE INTO completed VALUES (?,?,?)",
+                           (channel, day, window)).rowcount
+        if report.sent:
+            return
+        if not first:
+            print(f"WhatsApp test empty notice: window={window} skipped=already_reported", flush=True)
+            return
+        sent = batch.send("Không có thông tin mới được crawl.", "test", channel)
+        if not sent:
+            db.rollback()  # A failed notice can be retried in this same window.
+        report.record(bool(sent))
+        print(f"WhatsApp test empty notice: window={window} sent={bool(sent)}", flush=True)
+
+
 def send_crawled_info_to_whatsapp(
     items: List[Dict], *, history_path: Path = APPRAISAL_HISTORY, now: Optional[datetime] = None,
-    retry_only=False, batch=None,
+    retry_only=False, batch=None, window="auto",
 ) -> DeliveryReport:
     now = now or datetime.now(VN_TZ)
     report = DeliveryReport()
@@ -625,10 +657,8 @@ def send_crawled_info_to_whatsapp(
         report.sent += queued.sent
         report.failed += queued.failed
         report.deferred += queued.deferred
-    if not retry_only and not items and not (report.sent or report.failed or report.deferred):
-        for name, channel in CHANNELS.items():
-            if name != "main":
-                report.record(bool(batch.send("Không có thông tin mới được crawl.", name, channel)))
+    if not retry_only:
+        finish_digest(report, batch, history_path.parent, now, window)
     return report
 
 
@@ -661,7 +691,7 @@ def main(argv=None) -> int:
     print(f"Selected {len(crawled_items)} item(s) for {selected_window} WhatsApp window.", flush=True)
 
     batch = WhatsAppBatch()
-    report = send_crawled_info_to_whatsapp(crawled_items, now=now, batch=batch)
+    report = send_crawled_info_to_whatsapp(crawled_items, now=now, batch=batch, window=selected_window)
     ai_code = batch.reviews.exit_code() if legal_ai.publishing() else 0
     return report.exit_code() or (AI_FALLBACK_EXIT if ai_code else 0)
 
