@@ -154,8 +154,8 @@ class AppraisalTest(unittest.TestCase):
             main.main()
         calls = [call.args[0] for call in run.call_args_list]
         regular = [f"crawlers.{p.stem}" for p in Path("crawlers").glob("*.py") if p.stem != "__init__"]
-        self.assertCountEqual([cmd[2] for cmd in calls[:-1]], regular + ["crawlers.moj"])
-        normal, appraisal = [cmd for cmd in calls[:-1] if cmd[2] == "crawlers.moj"]
+        self.assertCountEqual([cmd[3] for cmd in calls[:-1]], regular + ["crawlers.moj"])
+        normal, appraisal = [cmd for cmd in calls[:-1] if cmd[3] == "crawlers.moj"]
         self.assertEqual(normal[normal.index("--prefixes") + 1].split(","),
                          [prefix for prefix in moj.DEFAULT_PREFIXES if prefix != CATEGORY])
         self.assertEqual(appraisal[appraisal.index("--prefixes") + 1], CATEGORY)

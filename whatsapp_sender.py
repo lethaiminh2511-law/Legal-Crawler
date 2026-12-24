@@ -41,6 +41,7 @@ IDLE_BETWEEN_MESSAGES = 1
 STARTUP_WAIT_SECONDS = 30
 STARTUP_POLL_SECONDS = 3
 AI_FALLBACK_EXIT = 3
+FEED_ERROR_EXIT = 4
 
 WINDOWS = {
     "morning": (time(22, 0), time(10, 0)),
@@ -222,17 +223,60 @@ class WhatsAppBatch:
         return None
 
 
-def load_crawled_items(folder: Path = Path(".")) -> List[Dict]:
+def valid_feed_row(row) -> bool:
+    if not isinstance(row, dict) or not isinstance(row.get("title"), str):
+        return False
+    for field in ("url", "source", "summary_raw", "published_at", "source_published_at", "category_url",
+                  "_ai_excerpt_id"):
+        if row.get(field) is not None and not isinstance(row[field], str):
+            return False
+    for field in ("download_urls", "attachment_urls"):
+        links = row.get(field) or []
+        if not isinstance(links, list) or not all(isinstance(link, str) for link in links):
+            return False
+    evidence = row.get("attachment_match")
+    if evidence is not None and (not isinstance(evidence, dict)
+            or not isinstance(evidence.get("source"), str) or not isinstance(evidence.get("file"), str)
+            or not isinstance(evidence.get("topics"), list)):
+        return False
+    try:
+        is_appraisal(row)
+        document_key(row)  # Invalid bracketed URLs can raise before a queue is opened.
+        return True
+    except ValueError:
+        return False
+
+
+def load_crawled_items(folder: Path = Path("."), *, errors=None) -> List[Dict]:
     dedicated_feed = folder / APPRAISAL_OUTPUT
-    has_feed = dedicated_feed.is_file()
+    files = sorted(folder.glob("*_articles.json"))
+    if dedicated_feed.is_file():
+        files.append(dedicated_feed)
     items = []
-    for file in sorted(folder.glob("*.json")):
-        with file.open(encoding="utf-8") as f:
-            rows = json.load(f)
-        if has_feed and file != dedicated_feed:
-            # An older moj_articles.json can contain the same URLs without attachments.
-            rows = [row for row in rows if not is_appraisal(row)]
-        items.extend(rows)
+
+    def problem(file, reason):
+        logging.error("Incomplete feed %s (%s)", file.name, reason)
+        if errors is not None:
+            errors.append(file.name)
+
+    if not files:
+        problem(folder, "no JSON outputs")
+    for file in files:
+        try:
+            with file.open(encoding="utf-8") as stream:
+                rows = json.load(stream)
+            if not isinstance(rows, list):
+                raise ValueError("expected list")
+        except (OSError, ValueError) as error:
+            problem(file, type(error).__name__)
+            continue
+        for index, row in enumerate(rows):
+            if not valid_feed_row(row):
+                problem(file, f"invalid row {index + 1}")
+                continue
+            if dedicated_feed in files and file != dedicated_feed and is_appraisal(row):
+                continue  # Skip legacy appraisal copies without attachments.
+            items.append(row)
     return items
 
 
@@ -317,6 +361,10 @@ def filter_items_by_window(items: List[Dict], window: str, now: Optional[datetim
 
     resolved_window = resolve_window(window, now)
     start_at, end_at = get_article_window(resolved_window, now)
+    if window == "auto":
+        # Cron starts at :55. Recheck the last five minutes of the previous
+        # interval. The per-channel delivery ledger suppresses duplicates.
+        start_at -= timedelta(minutes=5)
 
     selected = []
     first_day = now.date() - timedelta(days=APPRAISAL_DAYS - 1)
@@ -641,7 +689,7 @@ def finish_digest(report: DeliveryReport, batch: WhatsAppBatch, state_dir: Path,
 
 def send_crawled_info_to_whatsapp(
     items: List[Dict], *, history_path: Path = APPRAISAL_HISTORY, now: Optional[datetime] = None,
-    retry_only=False, batch=None, window="auto",
+    retry_only=False, batch=None, window="auto", allow_empty=True,
 ) -> DeliveryReport:
     now = now or datetime.now(VN_TZ)
     report = DeliveryReport()
@@ -649,15 +697,17 @@ def send_crawled_info_to_whatsapp(
     appraisals = [item for item in items if is_appraisal(item)]
     if retry_only and items:
         raise ValueError("Queue-only recovery cannot take new articles")
-    if appraisals or (history_path.is_file() if retry_only else Path(APPRAISAL_OUTPUT).is_file()):
-        report = send_appraisal_alerts(appraisals, history_path, now, retry_only=retry_only, batch=batch)
+    has_appraisal_feed = bool(appraisals) or (not retry_only and Path(APPRAISAL_OUTPUT).is_file())
+    if has_appraisal_feed or history_path.is_file():
+        report = send_appraisal_alerts(appraisals, history_path, now, retry_missing=True,
+                                       retry_only=retry_only or not has_appraisal_feed, batch=batch)
     others = [item for item in items if not is_appraisal(item)]
     if others or history_path.with_name("date_alerts.sqlite3").exists():
         queued = send_calendar_alerts(others, history_path.parent, now, batch=batch, retry_only=retry_only)
         report.sent += queued.sent
         report.failed += queued.failed
         report.deferred += queued.deferred
-    if not retry_only:
+    if not retry_only and (allow_empty or report.sent):
         finish_digest(report, batch, history_path.parent, now, window)
     return report
 
@@ -679,21 +729,27 @@ def main(argv=None) -> int:
             "afternoon before 19:30, otherwise evening."
         ),
     )
+    parser.add_argument("--incomplete", action="store_true", help="A crawl failed. Skip empty announcements.")
     parser.add_argument("--check", action="store_true", help="Check WAHA session and roles without sending")
     args = parser.parse_args(argv)
     if args.check:
         return 0 if check_waha() else 1
 
-    crawled_items = load_crawled_items()
+    errors = []
+    crawled_items = load_crawled_items(errors=errors)
+    incomplete = args.incomplete or bool(errors)
     now = datetime.now(VN_TZ)
     selected_window = resolve_window(args.window, now)
-    crawled_items = filter_items_by_window(crawled_items, selected_window, now)
+    crawled_items = filter_items_by_window(crawled_items, args.window, now)
     print(f"Selected {len(crawled_items)} item(s) for {selected_window} WhatsApp window.", flush=True)
 
     batch = WhatsAppBatch()
-    report = send_crawled_info_to_whatsapp(crawled_items, now=now, batch=batch, window=selected_window)
+    report = send_crawled_info_to_whatsapp(crawled_items, now=now, batch=batch, window=selected_window,
+                                            allow_empty=not incomplete)
     ai_code = batch.reviews.exit_code() if legal_ai.publishing() else 0
-    return report.exit_code() or (AI_FALLBACK_EXIT if ai_code else 0)
+    if incomplete:
+        logging.warning("Crawl incomplete. No empty notice for this run.")
+    return report.exit_code() or (FEED_ERROR_EXIT if incomplete else 0) or (AI_FALLBACK_EXIT if ai_code else 0)
 
 
 if __name__ == "__main__":

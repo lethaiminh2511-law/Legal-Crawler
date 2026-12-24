@@ -66,15 +66,17 @@ def run_crawlers(*, appraisals_only: bool = False):
 
         try:
             subprocess.run(
-                [sys.executable, "-m", module_name, *crawler_args],
+                [sys.executable, "-m", "crawlers.common.scheduled", module_name, *crawler_args],
                 check=True
             )
             print(f"✅ Success: {crawler_file.name}\n")
 
         except subprocess.CalledProcessError as e:
-            print(f"❌ Failed: {crawler_file.name}")
-            print(f"   Exit code: {e.returncode}\n")
-            traceback.print_exc()
+            if e.returncode == whatsapp_sender.FEED_ERROR_EXIT:
+                print(f"⚠️ Partial crawl: {crawler_file.name}. See source warnings.")
+            else:
+                print(f"❌ Failed: {crawler_file.name} (exit code {e.returncode})")
+                traceback.print_exc()
             failed.append(crawler_file.name)
 
     print("=" * 50)
@@ -89,7 +91,7 @@ def run_crawlers(*, appraisals_only: bool = False):
     return True
 
 
-def run_whatsapp_sender() -> int:
+def run_whatsapp_sender(*, incomplete=False) -> int:
     whatsapp_file = Path("whatsapp_sender.py")
 
     if not whatsapp_file.exists():
@@ -100,7 +102,7 @@ def run_whatsapp_sender() -> int:
 
     try:
         subprocess.run(
-            [sys.executable, str(whatsapp_file)],
+            [sys.executable, str(whatsapp_file)] + (["--incomplete"] if incomplete else []),
             check=True
         )
         print("✅ WhatsApp sender completed.")
@@ -109,6 +111,8 @@ def run_whatsapp_sender() -> int:
     except subprocess.CalledProcessError as e:
         if e.returncode == whatsapp_sender.AI_FALLBACK_EXIT:
             print("⚠️ WhatsApp delivery completed with AI errors. Check AI reviews.")
+        elif e.returncode == whatsapp_sender.FEED_ERROR_EXIT:
+            print("⚠️ Incomplete crawl. Check source errors before treating this window as empty.")
         else:
             print(f"❌ WhatsApp sender failed (exit code {e.returncode})")
         return e.returncode
@@ -119,15 +123,18 @@ def main(*, check_ai=False, retry_pending=False) -> int:
         return legal_ai.run_pending(check_only=True)
     if retry_pending:
         return whatsapp_sender.send_crawled_info_to_whatsapp([], retry_only=True).exit_code()
-    if not run_crawlers():
+    regular_ok = run_crawlers()
+    if not regular_ok:
         print("⚠️ Some sources failed. Continuing with the available feeds.")
-    if not run_crawlers(appraisals_only=True):
+    appraisal_ok = run_crawlers(appraisals_only=True)
+    if not appraisal_ok:
         print("⚠️ MOJ appraisal refresh failed. Sending available feeds.")
-    sender_code = run_whatsapp_sender()
+    incomplete = not (regular_ok and appraisal_ok)
+    sender_code = run_whatsapp_sender(incomplete=True) if incomplete else run_whatsapp_sender()
     # Public reviews were prepared before each alert. Only private reports
     # need a separate queue drain after delivery.
     ai_code = 0 if legal_ai.publishing() else legal_ai.run_pending()
-    return sender_code or ai_code
+    return sender_code or (whatsapp_sender.FEED_ERROR_EXIT if incomplete else ai_code)
 
 
 if __name__ == "__main__":

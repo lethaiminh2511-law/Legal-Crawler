@@ -30,7 +30,7 @@ class MainRunnerTest(unittest.TestCase):
             self.assertTrue(result)
             self.assertEqual(run.call_count, 1)
             run.assert_called_once_with(
-                [main.sys.executable, "-m", "crawlers.a"],
+                [main.sys.executable, "-m", "crawlers.common.scheduled", "crawlers.a"],
                 check=True,
             )
             self.assertIn("All crawlers completed successfully", output.getvalue())
@@ -55,7 +55,7 @@ class MainRunnerTest(unittest.TestCase):
 
             self.assertTrue(result)
             run.assert_called_once_with(
-                [main.sys.executable, "-m", "crawlers.a"],
+                [main.sys.executable, "-m", "crawlers.common.scheduled", "crawlers.a"],
                 check=True,
             )
 
@@ -78,7 +78,7 @@ class MainRunnerTest(unittest.TestCase):
 
             self.assertTrue(result)
             run.assert_called_once_with(
-                [main.sys.executable, "-m", "crawlers.a", "--days", "2"],
+                [main.sys.executable, "-m", "crawlers.common.scheduled", "crawlers.a", "--days", "2"],
                 check=True,
             )
 
