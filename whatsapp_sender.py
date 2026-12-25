@@ -371,7 +371,7 @@ def article_text(item, review=None):
     elif document and heading.rstrip(".") != description.rstrip("."):
         sections.append(description)
 
-    downloads = item.get("download_urls") or item.get("attachment_urls") or []
+    downloads = (item.get("download_urls") or []) + (item.get("attachment_urls") or [])
     if topics:
         evidence = item["attachment_match"]
         member = evidence["file"].rsplit(" / ", 1)[-1]

@@ -16,6 +16,7 @@ import urllib3
 from bs4 import BeautifulSoup
 
 from crawlers.common.dates import explicit_timestamp, html_publication_time, publication_time
+from crawlers.common.document_download import attachment_links
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 from crawlers.common.models import ParsedArticle as BaseArticle, article_to_json_dict as base_fields
 
@@ -296,6 +297,7 @@ def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
             or fallback.document_type
         ),
         attachment_count=attachment_count,
+        download_urls=attachment_links("vib", html, fallback.url),
     )
 
 

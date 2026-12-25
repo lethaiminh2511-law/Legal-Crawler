@@ -6,16 +6,17 @@ import logging
 import re
 import time
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Optional
-from urllib.parse import urlencode, urljoin, urlparse, urlunparse
+from urllib.parse import unquote, urlencode, urljoin, urlparse, urlunparse
 from zoneinfo import ZoneInfo
 
 import requests
 from bs4 import BeautifulSoup, Tag
 
 from crawlers.common.dates import explicit_timestamp, html_publication_time
+from crawlers.common.document_download import FILE_SUFFIX, normalize_attachment_url
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 from crawlers.common.models import ParsedArticle as BaseArticle, article_to_json_dict as base_fields
 
@@ -65,7 +66,6 @@ POLITE_DELAY_SECONDS = 0.8
 @dataclass
 class ParsedArticle(BaseArticle):
     category_url: str
-    download_urls: list[str] = field(default_factory=list)
 
 
 def clean_text(text: Optional[object]) -> str:
@@ -366,20 +366,17 @@ def appraisal_description(soup: BeautifulSoup) -> str:
 
 
 def appraisal_downloads(soup: BeautifulSoup, article_url: str) -> list[str]:
-    urls = []
-    for link in soup.select(".file-dinhkem a[href], [data-role='content'] a[download][href]"):
-        href = link["href"].strip()
-        if not href or href.startswith("#"):
+    urls = {}
+    for link in soup.select(".file-dinhkem a[href], #noi-dung-chi-tiet-tin a[href], [data-role='content'] a[href]"):
+        url = normalize_attachment_url(link["href"], article_url)
+        if not url:
             continue
-        # Preserve any query parameters needed by the download server.
-        url = urljoin(article_url, href)
-        parsed = urlparse(url)
-        host = parsed.hostname or ""
-        if parsed.scheme not in {"https", "http"} or parsed.username is not None:
-            continue
-        if (host == "moj.gov.vn" or host.endswith(".moj.gov.vn")) and url not in urls:
-            urls.append(url)
-    return urls
+        # File blocks can use opaque download endpoints. Inline links can
+        # point to other stories, so require a file suffix or download attribute.
+        if (link.find_parent(class_="file-dinhkem") or link.has_attr("download")
+                or FILE_SUFFIX.search(unquote(urlparse(url).path))):
+            urls[url] = None
+    return list(urls)
 
 
 def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
@@ -551,7 +548,6 @@ def article_to_json_dict(article: ParsedArticle) -> dict:
     return {
         **base_fields(article),
         "category_url": article.category_url,
-        **({"download_urls": article.download_urls} if article.download_urls else {}),
     }
 
 

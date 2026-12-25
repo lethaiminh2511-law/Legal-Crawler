@@ -1,4 +1,4 @@
-"""Find the first topic-bearing document in a download, without unpacking paths to disk."""
+"""Find topic matches or collect passages for AI without unpacking paths to disk."""
 
 from __future__ import annotations
 
@@ -23,9 +23,10 @@ MAX_EXPANDED = 128 * MIB
 MAX_MEMBERS = 512
 MAX_DEPTH = 4
 MAX_SECONDS = 120
+MAX_PASSAGES = 5
 OLE = bytes.fromhex("D0CF11E0A1B11AE1")
-WORD_PART = re.compile(r"word/(?:document|header\d*|footer\d*|footnotes|endnotes|comments)\.xml$")
-SUPPORTED = {".docx", ".docm", ".doc", ".pdf", ".zip", ".rar"}
+WORD_PART = re.compile(r"word/(?:document|header\d*|footer\d*|footnotes|endnotes)\.xml$")
+SUPPORTED = {".docx", ".docm", ".doc", ".pdf", ".zip", ".rar", ".7z"}
 FAILURES = (OSError, ValueError, RuntimeError, EOFError, zipfile.BadZipFile, zlib.error,
             expat.ExpatError, subprocess.SubprocessError)
 
@@ -38,8 +39,13 @@ def _run(command, data, *, deadline, output_limit=16 * MIB):
     limits = ["prlimit", "--as=1073741824", f"--fsize={output_limit}", "--cpu=25", "--"]
     env = {key: os.environ[key] for key in ("PATH", "TESSDATA_PREFIX", "ANTIWORDHOME") if key in os.environ}
     env.update(LANG="C.UTF-8", OMP_THREAD_LIMIT="1")
+    if isinstance(data, bytes):
+        source = {"input": data}
+    else:
+        data.seek(0)
+        source = {"stdin": data}
     with tempfile.TemporaryFile() as output:
-        result = subprocess.run(limits + command, input=data, stdout=output,
+        result = subprocess.run(limits + command, **source, stdout=output,
                                 stderr=subprocess.DEVNULL, timeout=min(30, seconds), env=env)
         if result.returncode or output.tell() >= output_limit:
             raise ValueError(f"{command[0]} failed or exceeded limit ({result.returncode})")
@@ -52,19 +58,35 @@ def _word_text(data):
     # separate words. Ignore XML attributes, relationship targets and field code.
     text = io.StringIO()
     parsing_text = False
+    omitted = 0
+    struck = False
 
     def reject_doctype(*args):
         raise ValueError("Word XML DTD")
 
     def start(name, attrs):
-        nonlocal parsing_text
+        nonlocal parsing_text, omitted, struck
         tag = name.rsplit("}", 1)[-1]
-        parsing_text = tag == "t"
+        if tag in ("del", "moveFrom", "rPrChange"):
+            omitted += 1
+        if omitted:
+            return
+        if tag == "r":
+            struck = False
+        if tag in ("strike", "dstrike"):
+            value = next((v for k, v in attrs.items() if k.rsplit("}", 1)[-1] == "val"), "1")
+            struck |= value.lower() not in ("false", "off", "0")
+        parsing_text = tag == "t" and not struck
         if tag in ("p", "br", "cr", "tab", "tc"):
             text.write(" ")
 
     def end(name):
-        nonlocal parsing_text
+        nonlocal parsing_text, omitted, struck
+        tag = name.rsplit("}", 1)[-1]
+        if tag in ("del", "moveFrom", "rPrChange"):
+            omitted -= 1
+        if tag == "r" and not omitted:
+            struck = False
         parsing_text = False
 
     def content(value):
@@ -92,6 +114,17 @@ def _display(name):
     return PurePosixPath(name).name[-140:] or "document"
 
 
+def document_order(name):
+    """Prefer the instrument to its annexes and explanatory reports, even inside ZIPs."""
+    plain = unicodedata.normalize("NFD", name.lower().replace("đ", "d"))
+    words = re.sub("[^a-z]", "", plain)
+    if any(label in words for label in ("phuluc", "baocao", "totrinh", "sosanh", "bieumau", "giaitrinh")):
+        return 2
+    if any(label in words for label in ("duthao", "nghidinh", "thongtu", "quyetdinh", "nghiquyet")):
+        return 0
+    return 1
+
+
 def _priority(name):
     # Check inexpensive Word text before committing the OCR budget to scans.
     return {".docx": 0, ".docm": 0, ".doc": 1, ".zip": 2, ".rar": 2, ".pdf": 3}.get(
@@ -100,9 +133,13 @@ def _priority(name):
 
 
 class _Scan:
-    def __init__(self, progress):
+    def __init__(self, progress, *, review=False, deadline=None):
         self.progress = progress
         self.deadline = time.monotonic() + MAX_SECONDS
+        if deadline is not None:
+            self.deadline = min(deadline, self.deadline)
+        self.review = review
+        self.passages = []
         self.remaining = MAX_EXPANDED
         self.members = MAX_MEMBERS
         self.errors = []
@@ -113,18 +150,27 @@ class _Scan:
         if len(self.errors) < 10:
             self.errors.append(f"{name}: {str(reason)[:160]}")
 
+    def complete(self):
+        return len(self.passages) >= MAX_PASSAGES if self.review else bool(self.topics)
+
     def match(self, text, name):
         text = text.replace("\u00ad", "").replace("\u200b", "")
         hits = keyword_hits(text, TOPIC_KEYWORDS, whole_words=True)
-        if hits:
+        if hits and not self.topics:
             self.topics, self.file = hits, name
-            if os.getenv("LEGAL_AI_ENABLED") == "1":
-                # Include context near a hit even in long PDFs.
-                lower = text.lower()
-                pos = min((i for hit in hits if (i := lower.find(hit.lower())) >= 0), default=0)
-                start = max(0, pos - 1800)
-                self.excerpt = text[start:start+8000]
-        return bool(hits)
+        if self.review or (hits and os.getenv("LEGAL_AI_ENABLED") == "1"):
+            text = unicodedata.normalize("NFC", " ".join(text.split()))
+            # Keep the hit near the beginning even after sharing the input across files.
+            lower = text.lower()
+            pos = min((i for hit in hits if (i := lower.find(hit.lower())) >= 0), default=0)
+            start = max(0, pos - (450 if self.review else 1800))
+            excerpt = text[start:start+12000]
+            if self.review:
+                if sum(c.isalpha() for c in excerpt) >= 12:
+                    self.passages.append((name, excerpt))
+            else:
+                self.excerpt = excerpt[:8000]
+        return self.complete()
 
     def pdf(self, data, name):
         raw = _run(["pdftotext", "-enc", "UTF-8", "-", "-"], data, deadline=self.deadline)
@@ -176,7 +222,13 @@ class _Scan:
                 raise ValueError("nested archive limit")
             if len(archive.infolist()) > MAX_MEMBERS:
                 raise ValueError("too many ZIP members")
-            for entry in sorted(archive.infolist(), key=lambda info: _priority(info.filename)):
+
+            def order(entry):
+                return (document_order(entry.filename) if self.review else 0, _priority(entry.filename))
+
+            for entry in sorted(archive.infolist(), key=order):
+                if self.review and is_word and entry.filename != "word/document.xml":
+                    continue  # Do not use Word comments or headers as legal provisions.
                 if entry.is_dir() or (is_word and not WORD_PART.fullmatch(entry.filename)):
                     continue
                 if PurePosixPath(entry.filename).name.startswith(("._", "~$")):
@@ -193,17 +245,17 @@ class _Scan:
                         self.visit(payload, member, depth + 1)
                 except FAILURES as exc:
                     self.error(member, exc)
-                if self.topics:
+                if self.complete():
                     return
 
-    def rar(self, data, name, depth):
+    def compressed_archive(self, data, name, depth):
         if depth >= MAX_DEPTH:
             raise ValueError("nested archive limit")
         listing = _run(["bsdtar", "-tf", "-"], data, deadline=self.deadline, output_limit=MIB)
         paths = listing.decode("utf-8").splitlines()
         if len(paths) > MAX_MEMBERS:
-            raise ValueError("too many RAR members")
-        for path in sorted(paths, key=_priority):
+            raise ValueError("too many archive members")
+        for path in sorted(paths, key=document_order if self.review else _priority):
             # Some MOJ RAR archives carry a Word package under a generated .tmp name.
             if PurePosixPath(path).suffix.lower() not in SUPPORTED | {".tmp", ".bin"}:
                 continue
@@ -211,7 +263,7 @@ class _Scan:
             try:
                 # Only stream individual files to stdout. No paths are created.
                 if any(c in path for c in "*?[]\x00"):
-                    raise ValueError("unsafe RAR pattern")
+                    raise ValueError("unsafe archive pattern")
                 self.reserve(0)
                 if self.remaining <= 0:
                     raise ValueError("archive limit")
@@ -221,7 +273,7 @@ class _Scan:
                 self.visit(payload, member, depth + 1)
             except FAILURES as exc:
                 self.error(member, exc)
-            if self.topics:
+            if self.complete():
                 return
 
     def visit(self, data, name, depth=0):
@@ -237,20 +289,30 @@ class _Scan:
                 if not raw.strip():
                     raise ValueError("no readable legacy Word text")
                 self.match(raw.decode("utf-8", "replace"), name)
-        elif data.startswith(b"Rar!\x1a\x07"):
-            self.rar(data, name, depth)
+        elif data.startswith((b"Rar!\x1a\x07", b"7z\xbc\xaf\x27\x1c")):
+            # libarchive needs seekable input for 7z. Reuse an anonymous file
+            # for all members, without creating paths supplied by the archive.
+            with tempfile.TemporaryFile() as source:
+                source.write(data)
+                self.compressed_archive(source, name, depth)
         elif b"%PDF-" in data[:1024]:
             self.pdf(data, name)
         elif depth == 0 or ext in SUPPORTED:
             raise ValueError("unsupported or invalid document")
 
 
-def scan_document(data: bytes, filename: str, *, progress: dict | None = None) -> dict:
+def scan_document(data: bytes, filename: str, *, progress: dict | None = None,
+                  review: bool = False, deadline: float | None = None) -> dict:
     """Return matches from body text only, a display name and any partial-read errors."""
-    scan = _Scan({} if progress is None else progress)
+    scan = _Scan({} if progress is None else progress, review=review, deadline=deadline)
     name = _display(filename)
     try:
         scan.visit(data, name)
     except FAILURES as exc:
         scan.error(name, exc)
-    return {**({"excerpt": scan.excerpt} if hasattr(scan, "excerpt") else {}), "topics": scan.topics, "file": scan.file, "errors": scan.errors}
+    result = {"topics": scan.topics, "file": scan.file, "errors": scan.errors}
+    if review:
+        result["passages"] = scan.passages
+    elif hasattr(scan, "excerpt"):
+        result["excerpt"] = scan.excerpt
+    return result

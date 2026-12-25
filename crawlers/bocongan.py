@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Optional
 from urllib.parse import urljoin
@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from crawlers.common.dates import publication_time
+from crawlers.common.document_download import normalize_attachment_url
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 from crawlers.common.models import ParsedArticle as BaseArticle, article_to_json_dict as base_fields
 
@@ -55,7 +56,6 @@ POLITE_DELAY_SECONDS = 0.6
 @dataclass
 class ParsedArticle(BaseArticle):
     category_id: int
-    download_urls: list[str] = field(default_factory=list)
 
 
 def clean_text(text: Optional[Any]) -> str:
@@ -222,10 +222,13 @@ def parse_article_record(record: dict[str, Any], category_id: int) -> ParsedArti
     url = build_article_url(record)
     if is_draft and slug and re.fullmatch(r"[\w-]+", slug):
         url = BASE_SITE_URL + "chinh-sach-phap-luat/lay-y-kien-du-thao/" + slug
-    files = [
-        f["url"] for f in record.get("attachedFiles") or []
-        if isinstance(f, dict) and str(f.get("url")).startswith("https://bocongan.gov.vn/media/")
-    ]
+    files = []
+    for file in record.get("attachedFiles") or []:
+        if not isinstance(file, dict) or not isinstance(file.get("url"), str):
+            continue
+        link = normalize_attachment_url(file["url"], BASE_SITE_URL)
+        if link.startswith(BASE_SITE_URL + "media/") and link not in files:
+            files.append(link)
     return ParsedArticle(
         title=title,
         url=url,
@@ -274,7 +277,6 @@ def article_to_json_dict(article: ParsedArticle) -> dict[str, Any]:
     return {
         **base_fields(article),
         "category_id": article.category_id,
-        **({"download_urls": article.download_urls} if article.download_urls else {}),
     }
 
 

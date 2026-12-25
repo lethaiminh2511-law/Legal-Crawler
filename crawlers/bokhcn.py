@@ -14,6 +14,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from crawlers.common.dates import VN_TZ, html_publication_time, try_parse_datetime
+from crawlers.common.document_download import attachment_links
 from crawlers.common.http import fetch_html
 from crawlers.common.io import write_json
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text
@@ -181,6 +182,13 @@ def extract_article_links(html: str, page_url: str) -> list[str]:
 
 
 def find_nearest_date_text(node: BeautifulSoup) -> str:
+    # The title may cite the date of the earlier instrument being amended.
+    row = node.find_parent(class_="row")
+    if row and (date := row.select_one(".nbh, .nd .time")):
+        match = DATE_PATTERN.search(clean_text(date.get_text(" ")))
+        if match:
+            return match.group(1)
+
     for candidate in [node, *node.parents]:
         if getattr(candidate, "name", None) == "[document]":
             break
@@ -206,7 +214,8 @@ def extract_timeline_article_links(
         href = clean_text(tag.get("href"))
         absolute_url = urljoin(page_url, href).split("#")[0].split("?")[0].strip()
 
-        if not LEGAL_DOCUMENT_URL_PATTERN.match(urlparse(absolute_url).path):
+        parsed = urlparse(absolute_url)
+        if parsed.hostname != "mst.gov.vn" or not LEGAL_DOCUMENT_URL_PATTERN.match(parsed.path):
             continue
 
         has_document_links = True
@@ -381,7 +390,9 @@ def parse_article(html: str, url: str) -> ParsedArticle:
     document_type = ""
     field = ""
     issued_date = ""
-    if LEGAL_DOCUMENT_URL_PATTERN.match(urlparse(url).path):
+    files = []
+    path = urlparse(url).path
+    if LEGAL_DOCUMENT_URL_PATTERN.match(path):
         code = extract_labeled_value(soup, "Số hiệu") or extract_labeled_value(
             soup,
             "Số / Ký hiệu",
@@ -390,6 +401,9 @@ def parse_article(html: str, url: str) -> ParsedArticle:
         document_type = extract_labeled_value(soup, "Hình thức văn bản")
         field = extract_labeled_value(soup, "Lĩnh vực")
         issued_date = extract_labeled_value(soup, "Ngày ban hành")
+        # Orders and laws share the same numeric detail pages and download markup.
+        section = "mst-drafts" if DRAFT_LEGAL_DOCUMENT_URL_PATTERN.match(path) else "mst-laws"
+        files = attachment_links(section, html, url)
 
     posted = html_publication_time(soup, ".detail-time, .article-date, .news-date, .publish-date, .detail__time")
     return ParsedLegalArticle(
@@ -405,10 +419,11 @@ def parse_article(html: str, url: str) -> ParsedArticle:
         document_type=document_type,
         field=field,
         issued_date=issued_date,
+        download_urls=files,
     )
 
 
-def legal_article_to_json_dict(article: ParsedArticle) -> dict[str, str | bool | None]:
+def legal_article_to_json_dict(article: ParsedArticle) -> dict[str, str | bool | list[str] | None]:
     output = article_to_json_dict(article)
     output.update(
         {
@@ -545,7 +560,7 @@ def crawl_bo_khoa_hoc_cong_nghe(
     require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
     max_timeline_pages: int = DEFAULT_TIMELINE_MAX_PAGES,
-) -> list[dict[str, Optional[str]]]:
+) -> list[dict[str, str | bool | list[str] | None]]:
     """
     Crawl the MST date listing page.
 
@@ -558,7 +573,7 @@ def crawl_bo_khoa_hoc_cong_nghe(
     session = requests.Session()
     session.headers.update(HEADERS)
 
-    results: list[dict[str, Optional[str]]] = []
+    results: list[dict[str, str | bool | list[str] | None]] = []
     seen_urls: set[str] = set()
 
     for normalized_date in target_dates:

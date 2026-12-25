@@ -25,6 +25,25 @@ class FakeSession:
 
 
 class BoCongAnCrawlerTest(unittest.TestCase):
+    def test_draft_keeps_unique_ministry_media_urls(self):
+        record = {
+            "title": "Dự thảo thông tư",
+            "slug": "du-thao-1",
+            "attachedFiles": [
+                {"url": "/media/bca-media/draft.docx"},
+                {"url": "https://bocongan.gov.vn/media/bca-media/draft.docx#section"},
+                {"url": "//bocongan.gov.vn/media/annex.doc?version=2"},
+                {"url": "//example.org/media/external.doc"},
+                {"url": "https://bocongan.gov.vn/not-media/wrong.pdf"},
+                {"url": None}, None,
+            ],
+        }
+        article = bocongan.parse_article_record(record, bocongan.DRAFT_DOCUMENT_CATEGORY_ID)
+        self.assertEqual(bocongan.article_to_json_dict(article)["download_urls"], [
+            "https://bocongan.gov.vn/media/bca-media/draft.docx",
+            "https://bocongan.gov.vn/media/annex.doc?version=2",
+        ])
+
     def test_cli_cookie_only_comes_from_runtime_configuration(self):
         with patch.dict(os.environ, clear=True), patch("sys.argv", ["bocongan.py"]), \
                 patch.object(bocongan, "crawl_bo_cong_an", return_value=[]) as crawl, \

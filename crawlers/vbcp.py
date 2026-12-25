@@ -6,24 +6,25 @@ import json
 import logging
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta
 from typing import Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from zoneinfo import ZoneInfo
 
 import requests
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, Tag
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
+from crawlers.common.document_download import normalize_attachment_url
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text
 
 VN_TZ = ZoneInfo("Asia/Ho_Chi_Minh")
 
 SOURCE_NAME = "Cổng Thông tin điện tử Chính phủ - Hệ thống văn bản"
 BASE_SITE_URL = "https://vanban.chinhphu.vn/"
-ALL_DOCUMENTS_URL = "https://vanban.chinhphu.vn/?mode=0&pageid=41852"
+ALL_DOCUMENTS_URL = "https://vanban.chinhphu.vn/he-thong-van-ban"
 
 REQUEST_TIMEOUT = 25
 POLITE_DELAY_SECONDS = 0.6
@@ -203,6 +204,11 @@ def find_grid_event_target(soup: BeautifulSoup) -> str:
     return ""
 
 
+def _file_links(container: Tag, selector: str, page_url: str) -> list[str]:
+    links = (normalize_attachment_url(tag["href"], page_url) for tag in container.select(selector))
+    return list(dict.fromkeys(link for link in links if link))
+
+
 def parse_list_documents(page_html: str, page_url: str) -> list[ParsedDocument]:
     soup = BeautifulSoup(page_html, "html.parser")
     documents: list[ParsedDocument] = []
@@ -225,11 +231,10 @@ def parse_list_documents(page_html: str, page_url: str) -> list[ParsedDocument]:
         issued_date_node = issued_cell.select_one(".issued-date")
         issued_date = clean_text(issued_date_node.get_text(" ") if issued_date_node else "")
         url = urljoin(page_url, detail_link.get("href", ""))
-        attachment_urls = [
-            urljoin(page_url, link.get("href", ""))
-            for link in summary_cell.select(".bl-doc-files a[href]")
-            if link.get("href")
-        ]
+        parts = urlsplit(url)
+        if parts.scheme not in {"http", "https"} or parts.netloc.lower() != "vanban.chinhphu.vn":
+            continue
+        attachment_urls = _file_links(summary_cell, ".bl-doc-files a[href], .bl-doc-file a[href]", page_url)
 
         title = f"{code} - {summary}" if code and summary else code or summary
         summary_raw = build_summary(
@@ -237,7 +242,6 @@ def parse_list_documents(page_html: str, page_url: str) -> list[ParsedDocument]:
                 "Số ký hiệu": code,
                 "Ngày ban hành": issued_date,
                 "Trích yếu": summary,
-                "Tài liệu đính kèm": "\n".join(attachment_urls),
             }
         )
 
@@ -285,13 +289,9 @@ def extract_detail_fields(detail_html: str) -> dict[str, str]:
             if label and value:
                 fields[label] = value
 
-    file_urls = [
-        urljoin(BASE_SITE_URL, link.get("href", ""))
-        for link in soup.select(".rp-file a.view-file[href], .doc-list a[href]")
-        if link.get("href") and not link.get("href", "").startswith("javascript:")
-    ]
+    file_urls = _file_links(soup, ".rp-file a.view-file[href], .doc-list a[href]", BASE_SITE_URL)
     if file_urls:
-        fields["attachment_urls"] = "\n".join(dict.fromkeys(file_urls))
+        fields["attachment_urls"] = "\n".join(file_urls)
 
     return fields
 
@@ -305,8 +305,9 @@ def merge_detail_fields(document: ParsedDocument, fields: dict[str, str]) -> Par
     signer = fields.get("Người ký", document.signer)
     summary = fields.get("Trích yếu", "")
     title = fields.get("title") or (f"{code} - {summary}" if code and summary else document.title)
-    attachment_urls = fields.get("attachment_urls", "")
-    attachments = attachment_urls.splitlines() if attachment_urls else document.attachment_urls
+    if not summary:
+        summary = document.title.removeprefix(f"{document.code} - ")
+    attachments = [*document.attachment_urls, *fields.get("attachment_urls", "").splitlines()]
 
     document.title = clean_text(title)
     document.published_at = format_datetime(issued_date) or document.published_at
@@ -316,7 +317,7 @@ def merge_detail_fields(document: ParsedDocument, fields: dict[str, str]) -> Par
     document.document_type = clean_text(document_type)
     document.agency = clean_text(agency)
     document.signer = clean_text(signer)
-    document.attachment_urls = [clean_text(item) for item in attachments if clean_text(item)]
+    document.attachment_urls = list(dict.fromkeys(attachments))
     document.summary_raw = build_summary(
         {
             "Số ký hiệu": document.code,
@@ -325,8 +326,7 @@ def merge_detail_fields(document: ParsedDocument, fields: dict[str, str]) -> Par
             "Loại văn bản": document.document_type,
             "Cơ quan ban hành": document.agency,
             "Người ký": document.signer,
-            "Trích yếu": summary or document.summary_raw,
-            "Tài liệu đính kèm": "\n".join(document.attachment_urls),
+            "Trích yếu": summary,
         }
     )
     return document
@@ -348,6 +348,12 @@ def document_to_json_dict(document: ParsedDocument) -> dict[str, object]:
         "signer": document.signer,
         "attachment_urls": document.attachment_urls,
     }
+
+
+def enrich_listing_row(row: dict, html: str) -> dict[str, object]:
+    """Reuse the crawler's detail parser when a grid omits its downloads."""
+    document = ParsedDocument(**{f.name: row[f.name] for f in fields(ParsedDocument) if f.name in row})
+    return document_to_json_dict(merge_detail_fields(document, extract_detail_fields(html)))
 
 
 def is_relevant_document(
@@ -433,7 +439,7 @@ def crawl_vbcp(
                 logging.info("Skip old document: %s", document.title)
                 continue
 
-            if fetch_details and document.url:
+            if (fetch_details or not document.attachment_urls) and document.url:
                 try:
                     logging.info("Fetching VBCP detail: %s", document.url)
                     detail_html = fetch_html(session, document.url)

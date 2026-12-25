@@ -87,6 +87,28 @@ class AppraisalTest(unittest.TestCase):
         self.assertTrue(moj.is_relevant_article(result))
         self.assertNotIn("Tải xuống", sender.format_crawled_item(moj.article_to_json_dict(result)))
 
+    def test_appraisal_files_in_body_and_download_block_share_trusted_urls(self):
+        detail = f"""<div id="noi-dung-chi-tiet-tin">
+            <p>Hồ sơ thẩm định về dịch vụ viễn thông</p>
+            <a href="{DOWNLOAD}#view">Hồ sơ</a>
+            <a href="/files/du-thao.docx?version=2">Dự thảo</a>
+            <a href="/portal/tin-tuc/chi-tiet/other.html">Tin khác</a>
+            <a href="https://moit.gov.vn/foreign.pdf">Ngoài cổng</a>
+            </div>
+            <div class="file-dinhkem">
+            <a href="{DOWNLOAD}">Tải về</a>
+            <a href="/api/download?id=123">Phụ lục</a>
+            <a href="https://unlisted.moj.gov.vn/x.pdf">Khác</a>
+            </div><a href="/files/related.pdf">Tin liên quan</a>"""
+        parsed = moj.parse_article_detail(detail, article("Hồ sơ thẩm định"))
+        self.assertTrue(moj.is_relevant_article(parsed))
+        self.assertEqual(moj.article_to_json_dict(parsed)["download_urls"], [
+            DOWNLOAD, "https://moj.gov.vn/files/du-thao.docx?version=2",
+            "https://moj.gov.vn/api/download?id=123",
+        ])
+        other = moj.parse_article_detail(detail, article(category=moj.DEFAULT_PREFIXES[1]))
+        self.assertNotIn("download_urls", moj.article_to_json_dict(other))
+
     def test_description_skips_an_empty_heading_before_a_list(self):
         detail = """<div data-role="content"><div>Hồ sơ thẩm định:</div>
                     <ul><li>(1) Dự thảo Quyết định.</li><li>(2) Dự thảo khác.</li></ul></div>"""

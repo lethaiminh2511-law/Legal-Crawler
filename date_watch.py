@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import re
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
@@ -19,8 +19,9 @@ import whatsapp_sender as sender
 from crawlers import bocongan as ca, bocongthuong as ct, bokhcn as mst, bvhttdl as vh
 from crawlers import duthaoonline as assembly, moj, ubndhn as hn, vbcp, vibonline
 from crawlers.common.dates import VN_TZ, format_datetime
-from crawlers.common.document_download import attachment_links
+from crawlers.common.document_download import attachment_links as downloads
 from crawlers.common.document_queue import enqueue_documents
+from crawlers.common.document_review import read_passages, review_links
 from crawlers.common.priority import PRIORITY
 from crawlers.common.http import fetch_html
 from crawlers.common.text import clean_text
@@ -32,7 +33,6 @@ PAGES = {
     "hn-laws": hn.DEFAULT_CATEGORY_URLS[1], "hn-orders": hn.DEFAULT_CATEGORY_URLS[2],
 }
 STATE = sender.APPRAISAL_HISTORY.parent
-FILE_TYPES = re.compile(r"\.(?:docx?|docm|xlsx?|pdf|rar|zip|7z)$", re.I)
 
 
 def mst_list(html: str) -> list[dict]:
@@ -57,39 +57,6 @@ def mst_list(html: str) -> list[dict]:
                               published_at=format_datetime(match[1]) if match else None,
                               publication_time_known=False)
     return list(found.values())
-
-
-def downloads(name, html, url):
-    soup = BeautifulSoup(html, "html.parser")
-    selectors = {
-        "ct-laws": ".frame-vb iframe[src], .detail-content .fileAttack a[href]",
-        "ct-drafts": ".fileAttack a[href]",
-        "vh-drafts": 'a[href*="/uploads/"]',
-        "vh-laws": ".vb-detail a[href]",
-    }
-    selector = selectors.get(name, 'a[href*="mediacdn.vn/document/"]')
-    candidates = [node.get("href") or node.get("src") for node in soup.select(selector)]
-    if name == "vh-laws":
-        # Only parse this document, never attachments from the related documents.
-        match = re.search(r"window\.__VB_DETAIL__\s*=\s*(\{.*?\})\s*;", html, flags=re.S)
-        if match:
-            data = json.loads(match[1]).get("TaiLieuDinhKem") or []
-            if isinstance(data, str):
-                data = json.loads(data)
-            candidates.extend(f.get("RelativeUrl") for f in data if isinstance(f, dict))
-    hosts = {urlsplit(url).hostname}
-    if name.startswith("mst-"):
-        hosts.add("mic.mediacdn.vn")
-    result = []
-    for raw in candidates:
-        if not raw:
-            continue
-        absolute = urljoin(url, raw).split("#")[0]
-        parts = urlsplit(absolute)
-        if parts.scheme == "https" and parts.hostname in hosts and FILE_TYPES.search(parts.path):
-            if absolute not in result:
-                result.append(absolute)
-    return result
 
 
 def get_listing(name: str, session: requests.Session, page=1, paging=None) -> list[dict]:
@@ -158,10 +125,15 @@ def get_listing(name: str, session: requests.Session, page=1, paging=None) -> li
 def enrich_row(name: str, session: requests.Session, row: dict) -> dict:
     url = row["url"]
     parsed = urlsplit(url)
-    if parsed.scheme not in {"http", "https"} or parsed.hostname != urlsplit(PAGES[name]).hostname:
+    if (parsed.scheme not in {"http", "https"}
+            or (parsed.hostname or "").removeprefix("www.") != urlsplit(PAGES[name]).hostname):
         raise ValueError("Unexpected detail host")
+    if name.startswith("cp") and row.get("attachment_urls") != []:
+        return row
     html = fetch_html(session, url, timeout=15)
-    if name.startswith("mst-"):
+    if name.startswith("cp"):
+        fields = vbcp.enrich_listing_row(row, html)
+    elif name.startswith("mst-"):
         fields = mst.legal_article_to_json_dict(mst.parse_article(html, url))
         fields["title"] = row["title"]
     elif name.startswith("vh-"):
@@ -174,8 +146,7 @@ def enrich_row(name: str, session: requests.Session, row: dict) -> dict:
         detail = vibonline.parse_article_detail(html, vibonline.ParsedArticle(**row))
         detail.published_at = row["published_at"]  # Keep the listing date for discovery.
         fields = vibonline.article_to_json_dict(detail)
-        fields["download_urls"] = attachment_links(name, html, url)
-        if fields.get("attachment_count") and not fields["download_urls"]:
+        if fields.get("attachment_count") and not fields.get("download_urls"):
             raise ValueError("VIB detail shows files but contains no readable download links")
     elif name.startswith("moj-"):
         fields = moj.article_to_json_dict(moj.parse_article_detail(html, moj.ParsedArticle(**row)))
@@ -189,8 +160,6 @@ def enrich_row(name: str, session: requests.Session, row: dict) -> dict:
                 result[key] = fields[key]
             else:
                 result.pop(key, None)
-    if name.startswith(("mst-", "vh-", "ct-")):
-        result["download_urls"] = downloads(name, html, url)
     # Never lose a topic already visible on the listing when a site returns
     # boilerplate, a shorter heading, or an unrelated meta description.
     if sender.matches_feed_topic(row) and not sender.matches_feed_topic(result):
@@ -225,9 +194,10 @@ def process(name, rows, state_dir, now, enrich=None, *, anchor=None):
         if entry["baseline"]:
             continue
         article = row
-        if enrich:
+        if enrich and not (name.startswith("cp") and row.get("attachment_urls")):
             # Check back sooner if a ministry published the card before its files.
-            waiting = name in PRIORITY and not old.get("detail", {}).get("download_urls")
+            detail = old.get("detail", {})
+            waiting = name in PRIORITY and not (detail.get("download_urls") or detail.get("attachment_urls"))
             ttl = 900 if waiting else 43200
             if old.get("listing") == row and old.get("detail") and stamp - old["checked"] < ttl:
                 article = old["detail"]
@@ -241,6 +211,12 @@ def process(name, rows, state_dir, now, enrich=None, *, anchor=None):
                     entry["seen"] = old.get("seen", stamp)
                     logging.warning("%s detail will retry: %s (%s)", name, row["url"], type(exc).__name__)
                 time.sleep(0.4)
+        # A brief detail outage must not use up the only delivery before the
+        # files arrive. Give it one more poll, then preserve the ordinary fallback.
+        if (name in PRIORITY and entry.get("retry") and not old.get("retry")
+                and os.getenv("LEGAL_AI_ENABLED") == "1"
+                and not (article.get("download_urls") or article.get("attachment_urls"))):
+            continue
         if sender.matches_feed_topic(article):
             # Timed VIB posts keep their normal digest. File-only discoveries
             # go to the shared delivery history when extraction finishes.
@@ -297,7 +273,24 @@ def catch_up(name, rows, state_dir, now, enrich, fetch_next):
     process(name, rows, state_dir, now, enrich, anchor=first)
 
 
-def poll_page(name, state_dir, now, check=False):
+def check_document(name, session, rows):
+    """Sample one attachment without touching AI, alert history or the delivery queues."""
+    for row in rows[:3]:
+        article = row if name == "ca-drafts" else enrich_row(name, session, row)
+        links = review_links(article)
+        if not links:
+            continue
+        passages = read_passages(links[:1])
+        if not passages:
+            raise ValueError("No readable text in sampled attachment")
+        logging.info("CHECK %s: %d links, sampled 1 file, %d characters extracted",
+                     name, len(links), sum(len(text) for _, text in passages))
+        return
+    raise ValueError("No attachment found in first three listings")
+
+
+def poll_page(name, state_dir, now, check=False, *, check_documents=False):
+    check = check or check_documents
     with requests.Session() as session:
         session.headers.update({"Accept-Language": "vi,en;q=0.7", "User-Agent": moj.HEADERS["user-agent"]})
         paging = {}
@@ -309,11 +302,13 @@ def poll_page(name, state_dir, now, check=False):
             if check:
                 raise ValueError("No readable dates")
         if check:
+            if check_documents:
+                check_document(name, session, rows)
             logging.info("CHECK %s: %d rows, %d dated, %d topic matches", name, len(rows),
                          sum(bool(r.get("published_at")) for r in rows), sum(map(sender.matches_feed_topic, rows)))
             return
         enrich = None
-        if name == "vib" or name.startswith(("mst-", "ct-", "vh-", "moj-")):
+        if name == "vib" or name.startswith(("cp", "mst-", "ct-", "vh-", "moj-")):
             def enrich(row):
                 return enrich_row(name, session, row)
         catch_up(name, rows, state_dir, now, enrich, lambda p: get_listing(name, session, p, paging))
@@ -375,8 +370,9 @@ def poll_mixed(name, state_dir, now):
     process("mixed-" + name, rows, state_dir, now)
 
 
-def poll_once(*, state_dir=STATE, now=None, check=False):
+def poll_once(*, state_dir=STATE, now=None, check=False, check_documents=False):
     """Poll unrelated hosts independently. One bad list must not cancel its siblings."""
+    check = check or check_documents
     now = now or datetime.now(VN_TZ)
     groups = {}
     for name, url in (PRIORITY if check else PAGES).items():
@@ -401,7 +397,7 @@ def poll_once(*, state_dir=STATE, now=None, check=False):
                 elif name in MIXED:
                     poll_mixed(name, state_dir, now)
                 else:
-                    poll_page(name, state_dir, now, check)
+                    poll_page(name, state_dir, now, check, check_documents=check_documents)
             except Exception as exc:
                 failures.append(name)
                 logging.error("FAILED %s (%s): %s", name, type(exc).__name__, exc)
@@ -420,4 +416,7 @@ if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="Read the 12 priority listings without sending or saving")
-    raise SystemExit(int(bool(poll_once(check=parser.parse_args().check))))
+    parser.add_argument("--check-documents", action="store_true",
+                        help="Sample one file per priority listing without AI calls, messages or state changes")
+    args = parser.parse_args()
+    raise SystemExit(int(bool(poll_once(check=args.check, check_documents=args.check_documents))))

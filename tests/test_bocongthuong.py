@@ -73,6 +73,49 @@ class BoCongThuongCrawlerTest(unittest.TestCase):
         )
         self.assertEqual(articles[0].published_at, "2026-08-14 00:00")
         self.assertEqual(articles[0].summary_raw, "43/2026/TT-BCT")
+        self.assertEqual(articles[0].download_urls, ["https://moit.gov.vn/upload/file.pdf"])
+
+        detail = """
+            <div class="frame-vb"><iframe src="/upload/file.pdf#zoom=100"></iframe></div>
+            <div class="detail-content"><ul class="fileAttack">
+                <li><a href="/upload/appendix.docx">Phụ lục</a></li>
+            </ul></div>
+            <table><tr><td><a href="/upload/other.pdf">Văn bản liên quan</a></td></tr></table>
+        """
+        cached = bocongthuong.ParsedArticle(**bocongthuong.article_to_json_dict(articles[0]))
+        enriched = bocongthuong.parse_article_detail(detail, cached)
+        self.assertEqual(bocongthuong.article_to_json_dict(enriched)["download_urls"], [
+            "https://moit.gov.vn/upload/file.pdf", "https://moit.gov.vn/upload/appendix.docx",
+        ])
+
+    def test_draft_files_are_scoped_to_one_row_and_merged_with_detail(self):
+        html = """
+            <tr><td><div class="title-vb"><a href="/du-thao-van-ban/a.html">Dự thảo A</a></div>
+              <div>Ngày bắt đầu: 24/12/2026 - Ngày hết hạn: 24/01/2027</div></td>
+              <td><a href="/upload/a.docx"><i class="fas fa-download"></i></a>
+                  <a href="https://external.example/a.pdf">Bên ngoài</a></td>
+              <td><a href="/du-thao-van-ban/a.html&amp;gopy=1">Xem góp ý</a></td></tr>
+            <tr><td><a href="/du-thao-van-ban/b.html">Dự thảo B</a></td>
+              <td><a href="/upload/b.pdf">Tải về</a></td></tr>
+        """
+        a, b = bocongthuong.extract_draft_listing_articles(html)
+        self.assertEqual(a.download_urls, ["https://moit.gov.vn/upload/a.docx"])
+        self.assertEqual(b.download_urls, ["https://moit.gov.vn/upload/b.pdf"])
+        detail = '<ul class="fileAttack"><li><a href="/upload/a2.zip">Hồ sơ</a></li></ul>'
+        self.assertEqual(bocongthuong.parse_article_detail(detail, a).download_urls, [
+            "https://moit.gov.vn/upload/a.docx", "https://moit.gov.vn/upload/a2.zip",
+        ])
+
+    def test_news_does_not_collect_documents(self):
+        html = """
+            <article class="article-news"><a href="/tin-tuc/news.html">Tin</a>
+              <div class="fileAttack"><a href="/upload/a.pdf">PDF</a></div>
+            </article>
+        """
+        item, = bocongthuong.extract_listing_articles(html)
+        self.assertNotIn("download_urls", bocongthuong.article_to_json_dict(
+            bocongthuong.parse_article_detail(html, item)
+        ))
 
     def test_crawl_fetches_news_and_legal_document_listings(self):
         class FakeResponse:

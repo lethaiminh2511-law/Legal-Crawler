@@ -1,5 +1,8 @@
 import io
 import shutil
+import subprocess
+import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -144,3 +147,36 @@ class DocumentTextTest(unittest.TestCase):
                 result = docs.scan_document(payload, "file.zip")
                 self.assertEqual(result["topics"], [])
                 self.assertTrue(result["errors"])
+
+    def test_review_preserves_current_word_text_and_excludes_editorial_content(self):
+        data = word("""
+            <w:del><w:r><w:t>Nhãn hiệu</w:t></w:r></w:del>
+            <w:moveFrom><w:r><w:t>Bản quyền</w:t></w:r></w:moveFrom>
+            <w:r><w:rPr><w:strike/></w:rPr><w:t>Cạnh tranh</w:t></w:r>
+            <w:r><w:rPr><w:dstrike w:val="1"/></w:rPr><w:t>Bí mật kinh doanh</w:t></w:r>
+            <w:r><w:rPr><w:strike w:val="0"/></w:rPr><w:t>Phạm vi điều chỉnh.</w:t></w:r>
+            <w:ins><w:r><w:t> Điều kiện đăng ký.</w:t></w:r></w:ins>
+            """, ("word/comments.xml", xml("<w:t>Sở hữu trí tuệ</w:t>")))
+        self.assertEqual(docs.scan_document(data, "a.docx")["topics"], [])
+        result = docs.scan_document(data, "a.docx", review=True)
+        self.assertEqual(result["passages"], [("a.docx", "Phạm vi điều chỉnh. Điều kiện đăng ký.")])
+
+    def test_review_reads_ocr_pages_without_topic_and_recognizes_7z(self):
+        pages = [b"\f\f", b"page1", b"Page one of the draft", b"page2", b"Page two of the draft"]
+        with patch.object(docs, "_run", side_effect=[b"folder/draft.pdf\n", pdf(""), *pages]):
+            result = docs.scan_document(b"7z\xbc\xaf\x27\x1c", "a.7z", review=True)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual([t for _, t in result["passages"]], ["Page one of the draft", "Page two of the draft"])
+
+    @unittest.skipUnless(shutil.which("bsdtar") and shutil.which("prlimit"), "libarchive required")
+    def test_real_7z_supports_seeking_to_multiple_word_members(self):
+        with tempfile.TemporaryDirectory() as temp:
+            for filename in ("phu-luc.docx", "du-thao.docx"):
+                Path(temp, filename).write_bytes(word(f"<w:t>Nội dung văn bản {filename}</w:t>"))
+            data = subprocess.check_output(
+                ["bsdtar", "--format=7zip", "-cf", "-", "phu-luc.docx", "du-thao.docx"], cwd=temp
+            )
+        result = docs.scan_document(data, "dossier.7z", review=True)
+        self.assertEqual(result["errors"], [])
+        self.assertEqual([name for name, _ in result["passages"]],
+                         ["dossier.7z / du-thao.docx", "dossier.7z / phu-luc.docx"])
