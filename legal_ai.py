@@ -204,8 +204,6 @@ def vietnamese_review(result):
         if len(impacts) > 4:
             points.append(f"… và {len(impacts)-4} tác động khác.")
         lines.append("🎯 *Tác động dự kiến*\n" + "\n".join(points))
-    else:
-        lines.append("🎯 Chưa đủ căn cứ xác định đối tượng chịu tác động.")
     return "\n\n".join(lines)
 
 

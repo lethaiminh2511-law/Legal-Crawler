@@ -179,10 +179,13 @@ class LegalAI(unittest.TestCase):
                 self.assertEqual(batch.prepare(item), sender.article_text(item))
         self.assertEqual(self.post.call_count, 1)
 
-    def test_no_impact_still_contains_one_summary_and_source(self):
+    def test_no_impact_goes_straight_from_summary_to_details(self):
         self.respond(dict(RESULT, impacts=[]))
         message = sender.WhatsAppBatch().prepare(ITEM)
-        self.assertIn("Chưa đủ căn cứ", message)
+        self.assertEqual(message, sender.WhatsAppBatch().prepare(ITEM, cached_only=True))
+        self.assertNotIn("🎯", message)
+        self.assertNotIn("Chưa đủ căn cứ", message)
+        self.assertIn(f"📝 *Tóm tắt*\n{RESULT['summary']}\n\n🔗 *Chi tiết*", message)
         self.assertEqual(message.count(RESULT["summary"]), 1)
         self.assertEqual(message.count(ITEM["url"]), 1)
         self.assertNotIn("Phạm vi đọc", message)
