@@ -144,8 +144,10 @@ ghi **Tin mới**. Giờ 00:00 chỉ được dùng khi có giờ đăng thực.
 giữ từ khóa và các liên kết tải tệp đính kèm của hồ sơ.
 
 Khi trích dẫn khớp nguồn, tóm tắt AI thay cho mô tả gốc, kèm tối đa bốn
-tác động theo nhóm đối tượng trong cùng tin. Trích dẫn khớp không bảo đảm
-AI diễn giải đúng. Phạm vi dữ liệu đã đọc chỉ có trong báo cáo nội bộ.
+tác động theo nhóm đối tượng trong cùng tin. Nếu chưa xác định được đối tượng
+chịu tác động, bot giữ phần tóm tắt và bỏ qua mục **Tác động dự kiến**.
+Trích dẫn khớp không bảo đảm AI diễn giải đúng. Phạm vi dữ liệu đã đọc
+chỉ có trong báo cáo nội bộ.
 
 Các lần quét nhanh MOJ, trang chỉ ghi ngày, trình đọc tệp đính kèm và
 `whatsapp_sender.py` đều dùng chung luồng này. Thời gian chờ AI có thể
