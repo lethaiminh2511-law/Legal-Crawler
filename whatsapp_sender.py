@@ -20,6 +20,7 @@ import legal_ai
 from crawlers.common.dates import explicit_timestamp
 from crawlers.common.keywords import is_relevant_text
 from crawlers.common.priority import file_topics, is_vib_draft
+from crawlers.common.text import same_headline
 from crawlers.common.tracking import document_key, is_calendar_item
 from crawlers.moj import (
     APPRAISAL_DAYS, APPRAISAL_OUTPUT, canonicalize_url, is_appraisal_category,
@@ -359,16 +360,16 @@ def article_text(item, review=None):
     topics = file_topics(item)
     document = is_appraisal(item) or is_calendar_item(item) or bool(topics)
     description = summary or title
-    same = title.rstrip(".") == description.rstrip(".")
+    same = same_headline(title, description)
     heading = "Tài liệu thẩm định" if not review and is_appraisal(item) and same else title
     metadata = [f"🏛️ *Nguồn:* {source}"] if source else []
     metadata.append(publication_label(item))
     sections = [f"📰 *{heading}*", "\n".join(metadata)]
     if review:
         sections.append(review)
-    elif not document and summary:
+    elif not document and summary and not same:
         sections.append("📝 *Tóm tắt*\n" + summary)
-    elif document and heading.rstrip(".") != description.rstrip("."):
+    elif document and not same_headline(heading, description):
         sections.append(description)
 
     downloads = (item.get("download_urls") or []) + (item.get("attachment_urls") or [])

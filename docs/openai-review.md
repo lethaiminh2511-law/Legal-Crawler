@@ -5,6 +5,13 @@ nguyên bộ lọc và lịch quét. Khi bật phân tích trên WhatsApp, bot c
 tắt và tác động trước khi gửi. Nếu không có kết quả hợp lệ, bot dùng mô tả
 gốc và không gửi thêm bản phân tích sau đó.
 
+Với tin tức trên `mst.gov.vn`, bot đọc đoạn mở đầu và thân bài trong giới hạn 16.000
+byte UTF-8 cho cả đầu vào. Bot loại tin liên quan, chú thích ảnh và video, cùng tiêu đề
+lặp trong thân bài. Trích dẫn phải khớp nội dung phía sau tiêu đề. Nếu tin chỉ có
+tiêu đề, bot bỏ qua AI và vẫn gửi liên kết. Khi AI lỗi hoặc trả về một trong các câu
+báo thiếu dữ liệu đã nhận diện, WhatsApp dùng mô tả ngắn của nguồn nếu có. Bộ lọc
+được áp dụng cả với các bản tóm tắt cũ trong bộ nhớ đệm.
+
 ## AI đọc tài liệu nào?
 
 Với 12 chuyên mục dưới đây, bot lấy liên kết tệp từ danh sách và trang chi tiết.
