@@ -191,6 +191,95 @@ class LegalAI(unittest.TestCase):
         self.assertNotIn("Phạm vi đọc", message)
         self.assertNotIn(QUOTE, message)
 
+    def test_unavailable_status_and_impacts_do_not_replace_a_supported_summary(self):
+        notice = ("Không đủ dữ liệu để xác định đây là dự thảo hay quy định đã ban hành, "
+                  "cũng như chưa xác định được đối tượng chịu tác động.")
+        self.respond(dict(RESULT, summary=RESULT["summary"] + " " + notice, impacts=[]))
+        batch = sender.WhatsAppBatch()
+        message = batch.prepare(ITEM)
+        self.assertIn(f"📝 *Tóm tắt*\n{RESULT['summary']}\n\n🔗 *Chi tiết*", message)
+        self.assertNotIn(QUOTE, message)
+        self.assertEqual(batch.reviews.stats.errors, 0)
+        self.assertEqual(sender.WhatsAppBatch().prepare(ITEM, cached_only=True), message)
+        self.post.assert_called_once()
+
+    def test_old_cached_review_omits_only_the_unavailable_details(self):
+        fact = "TP. Đà Nẵng hỗ trợ 1.454 tổ."
+        result = dict(RESULT, summary=fact + " Chưa rõ đây là dự thảo hay quy định đã ban hành.",
+                      impacts=[dict(RESULT["impacts"][0], reason="Chưa đủ căn cứ để xác định nhóm bị ảnh hưởng.")])
+        uid = ai.enqueue(ITEM)
+        with self.db:
+            self.db.execute("UPDATE jobs SET status='ready', result=? WHERE id=?", (json.dumps(result), uid))
+        message = sender.WhatsAppBatch().prepare(ITEM, cached_only=True)
+        self.assertEqual(message, sender.article_text(ITEM, "📝 *Tóm tắt*\n" + fact))
+        self.post.assert_not_called()
+
+    def test_placeholder_impacts_are_omitted_before_validating_real_quotes(self):
+        impact = RESULT["impacts"][0]
+        self.respond(dict(RESULT, impacts=[
+            dict(impact, reason="Chưa xác định được đối tượng chịu tác động.", quote=""),
+            dict(impact, reason="Phải xác minh, nhưng chưa rõ tình trạng pháp lý của văn bản."),
+        ]))
+        batch = sender.WhatsAppBatch()
+        self.assertEqual(batch.prepare(ITEM), sender.article_text(ITEM, ai.vietnamese_review(
+            dict(RESULT, impacts=[dict(impact, reason="Phải xác minh.")]))))
+        self.assertEqual(batch.reviews.stats.errors, 0)
+        report, = ai.reports(self.db, {})
+        self.assertEqual([i["reason"] for i in report["analysis"]["impacts"]], ["Phải xác minh."])
+
+    def test_screenshot_with_no_facts_is_a_normal_fallback(self):
+        filler = ('Văn bản có chủ đề “Đà Nẵng tăng nguồn lực thúc đẩy chuyển đổi số tại cơ sở”, '
+                  'nhưng phần được cung cấp chỉ là tiêu đề nên chưa có căn cứ để tóm tắt thêm nội dung cụ thể. '
+                  'Không đủ dữ liệu để xác định đây là dự thảo hay quy định đã ban hành, '
+                  'cũng như chưa xác định được đối tượng chịu tác động.')
+        for n, summary in enumerate((filler, "", "Chưa có thông tin về đối tượng chịu tác động.")):
+            with self.subTest(summary=summary):
+                item = dict(ITEM, url=ITEM["url"] + str(n))
+                self.respond(dict(summary=summary, quote="", impacts=[]))
+                batch = sender.WhatsAppBatch()
+                self.assertEqual(batch.prepare(item), sender.article_text(item))
+                self.assertEqual(batch.reviews.stats.errors, 0)
+                self.assertEqual(batch.reviews.stats.ready, 0)
+                self.assertEqual(sender.WhatsAppBatch().prepare(item), sender.article_text(item))
+        self.assertEqual(self.post.call_count, 3)
+
+    def test_unknown_details_disappear_without_altering_legal_facts(self):
+        fact = "Dự thảo không áp dụng cho hộ kinh doanh."
+        for extra in (" Chưa thể xác định đây là dự thảo hay văn bản đã ban hành.",
+                      " Nguồn không nêu rõ đối tượng bị ảnh hưởng.",
+                      " Chưa đủ cơ sở để xác định đối tượng chịu tác động.",
+                      " Từ nội dung được cung cấp, chưa rõ đây là văn bản đã ban hành hay dự thảo.",
+                      " Nội dung được cung cấp chưa đủ để xác định đối tượng chịu tác động.",
+                      " Đối tượng chịu tác động chưa được xác định.",
+                      " Không xác định được đối tượng tác động.",
+                      " Không đủ dữ liệu để xác định đây là dự thảo hay quy định đã ban hành.\n"
+                      "Chưa xác định được đối tượng\nchịu tác động.",
+                      " NHÓM CHỊU TÁC ĐỘNG: Chưa xác định.",
+                      " Không có thông tin về tình trạng pháp lý.",
+                      " Tuy nhiên, chưa rõ đối tượng chịu tác động.",
+                      " Không đủ dữ liệu để tóm tắt."):
+            with self.subTest(extra=extra):
+                result = dict(RESULT, summary=fact + extra, impacts=[])
+                self.assertEqual(ai.vietnamese_review(result), "📝 *Tóm tắt*\n" + fact)
+        for text in ("Nếu chưa xác định được đối tượng vi phạm, cơ quan phải xác minh.",
+                     "Không đủ dữ liệu để xác định thiệt hại thì áp dụng phương pháp khác.",
+                     "Không đủ dữ liệu để xác định thiệt hại, dự thảo yêu cầu xác minh.",
+                     "Chưa xác định được đối tượng chịu tác động thì phải tổ chức đánh giá.",
+                     "Dự thảo không nêu ngày hiệu lực.",
+                     "Dự thảo chưa xác định mức phí.",
+                     "Không có dữ liệu cá nhân trong dự thảo.",
+                     "Dự thảo quy định trường hợp chưa xác định được đối tượng chịu tác động.",
+                     "Bộ đang lấy ý kiến dự thảo. Nghị định cũ vẫn có hiệu lực."):
+            with self.subTest(text=text):
+                self.assertEqual(ai.vietnamese_review(dict(RESULT, summary=text, impacts=[])),
+                                 "📝 *Tóm tắt*\n" + text)
+
+    def test_empty_impact_labels_leave_no_heading_or_count(self):
+        empty = ("Chưa có.", "N/A", "Không có", "Chưa rõ.", "Đối tượng chịu tác động: Chưa xác định.")
+        impacts = [dict(RESULT["impacts"][0], reason=text) for text in empty]
+        self.assertEqual(ai.vietnamese_review(dict(RESULT, impacts=impacts)),
+                         "📝 *Tóm tắt*\n" + RESULT["summary"])
+
     def test_legacy_pending_notices_never_trigger_a_followup(self):
         uid = ai.enqueue(ITEM)
         with self.db:

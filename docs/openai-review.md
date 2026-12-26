@@ -8,9 +8,7 @@ gốc và không gửi thêm bản phân tích sau đó.
 Với tin tức trên `mst.gov.vn`, bot đọc đoạn mở đầu và thân bài trong giới hạn 16.000
 byte UTF-8 cho cả đầu vào. Bot loại tin liên quan, chú thích ảnh và video, cùng tiêu đề
 lặp trong thân bài. Trích dẫn phải khớp nội dung phía sau tiêu đề. Nếu tin chỉ có
-tiêu đề, bot bỏ qua AI và vẫn gửi liên kết. Khi AI lỗi hoặc trả về một trong các câu
-báo thiếu dữ liệu đã nhận diện, WhatsApp dùng mô tả ngắn của nguồn nếu có. Bộ lọc
-được áp dụng cả với các bản tóm tắt cũ trong bộ nhớ đệm.
+tiêu đề, bot bỏ qua AI và vẫn gửi liên kết.
 
 ## AI đọc tài liệu nào?
 
@@ -202,6 +200,11 @@ giữ từ khóa và các liên kết tải tệp đính kèm của hồ sơ.
 Khi trích dẫn khớp nguồn, tóm tắt AI thay cho mô tả gốc, kèm tối đa bốn
 tác động theo nhóm đối tượng trong cùng tin. Nếu chưa xác định được đối tượng
 chịu tác động, bot giữ phần tóm tắt và bỏ qua mục **Tác động dự kiến**.
+Bot lọc các câu báo thiếu thông tin về tình trạng pháp lý hoặc đối tượng chịu
+tác động trong cả kết quả mới và kết quả đã lưu. Bot giữ nội dung có căn cứ
+và kiểm tra trích dẫn của từng ý được giữ lại trong kết quả mới. Nếu không còn
+gì để tóm tắt, bot dùng mô tả gốc khi có và khác tiêu đề. Nếu không có mô tả
+riêng, tin vẫn giữ tiêu đề, nguồn, thời gian và liên kết.
 Trích dẫn khớp không bảo đảm AI diễn giải đúng. Phạm vi dữ liệu đã đọc
 chỉ có trong báo cáo nội bộ.
 
@@ -230,7 +233,8 @@ umask 077
 
 Có thể bỏ --profiles để chỉ đọc tóm tắt và vai trò. Mỗi dòng là một kết quả JSON.
 ready nghĩa là trích dẫn có trong nguồn, vẫn cần luật sư kiểm tra cách diễn giải.
-`review` cần kiểm tra thủ công. `pending` đang chờ hoặc chờ thử lại.
+`skipped` nghĩa là AI không có nội dung để tóm tắt. Bot bỏ qua phần này và không
+tính là lỗi. `review` cần kiểm tra thủ công. `pending` đang chờ hoặc chờ thử lại.
 `reading` đang tải và đọc tài liệu. `unreadable` chưa lấy được văn bản để phân tích. Không có vai trò khớp
 chưa đủ để kết luận khách hàng không liên quan.
 
