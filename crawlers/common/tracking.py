@@ -20,14 +20,19 @@ def is_calendar_item(item: dict) -> bool:
     """Only document listings and items known to lack an explicit time use fast delivery."""
     if not item.get("url"):
         return False
-    url = urlsplit(item["url"])
-    host = (url.hostname or "").lower().removeprefix("www.")
-    path = url.path.lower()
     if item.get("date_only") is not None:
         return bool(item["date_only"])
     if re.fullmatch(r"(?:\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{4})",
                     (item.get("published_at") or "").strip()):
         return True
+    return is_calendar_url(item["url"])
+
+
+def is_calendar_url(value: str) -> bool:
+    """Recognize legal sections independently of any timestamp on a news item."""
+    url = urlsplit(value)
+    host = (url.hostname or "").lower().removeprefix("www.")
+    path = url.path.lower()
     if host in {"vanban.chinhphu.vn", "vanban.hanoi.gov.vn", "duthaoonline.quochoi.vn"}:
         return True
     if host == "bocongan.gov.vn":

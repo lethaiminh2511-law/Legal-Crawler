@@ -6,6 +6,45 @@ from crawlers import bokhcn
 
 
 class BoKhcnTimelineTest(unittest.TestCase):
+    def test_regular_and_draft_details_keep_downloads_out_of_news(self):
+        html = """
+            <h1>Văn bản</h1>
+            <div class="content hidden"><ul>
+              <li><a class="doc-download" href="https://mic.mediacdn.vn/document/a.pdf">PDF</a></li>
+              <li><a class="doc-download" href="https://mic.mediacdn.vn/document/a.pdf#page=1">Xem</a></li>
+              <li><a class="doc-download" href="https://mic.mediacdn.vn/document/b.docx">Dự thảo</a></li>
+              <li><a class="doc-download" href="https://other.mediacdn.vn/document/c.pdf">Khác</a></li>
+            </ul></div>
+        """
+        for path in ("van-ban-phap-luat/35599.htm", "van-ban-phap-luat/du-thao/2646.htm"):
+            with self.subTest(path=path):
+                item = bokhcn.parse_article(html, bokhcn.BASE_SITE_URL + path)
+                self.assertEqual(bokhcn.legal_article_to_json_dict(item)["download_urls"], [
+                    "https://mic.mediacdn.vn/document/a.pdf", "https://mic.mediacdn.vn/document/b.docx",
+                ])
+        news = bokhcn.parse_article(html, bokhcn.BASE_SITE_URL + "tin-tuc-123456.htm")
+        self.assertNotIn("download_urls", bokhcn.legal_article_to_json_dict(news))
+
+    def test_timeline_selects_issue_date_instead_of_date_cited_in_title(self):
+        html = """
+            <tr class="row"><td class="nd">
+              <p>Thông tư sửa đổi Thông tư ngày 24/12/2025</p>
+              <a href="/van-ban-phap-luat/35599.htm">Xem chi tiết</a>
+            </td><td class="nbh">23/12/2026</td></tr>
+        """
+        result = bokhcn.extract_timeline_article_links(html, bokhcn.BASE_SITE_URL, "23-12-2026")
+        self.assertEqual(result.urls, ["https://mst.gov.vn/van-ban-phap-luat/35599.htm"])
+
+    def test_timeline_selects_start_date_instead_of_deadline(self):
+        html = """
+            <div class="row">
+              <div class="nd"><p class="time">Ngày bắt đầu 24/12/2026 - Ngày hết hạn 05/01/2027</p></div>
+              <a href="/van-ban-phap-luat/du-thao/2646.htm">Xem chi tiết</a>
+            </div>
+        """
+        result = bokhcn.extract_timeline_article_links(html, bokhcn.BASE_SITE_URL, "05-01-2027")
+        self.assertEqual(result.urls, [])
+
     def test_get_target_dates_uses_calendar_days_ending_today(self):
         now = datetime(2026, 8, 15, 10, 0, tzinfo=bokhcn.VN_TZ)
 

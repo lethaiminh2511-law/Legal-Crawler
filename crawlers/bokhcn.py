@@ -14,11 +14,12 @@ import requests
 from bs4 import BeautifulSoup
 
 from crawlers.common.dates import VN_TZ, html_publication_time, try_parse_datetime
+from crawlers.common.document_download import attachment_links
 from crawlers.common.http import fetch_html
 from crawlers.common.io import write_json
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text
 from crawlers.common.models import ParsedArticle, article_to_json_dict
-from crawlers.common.text import clean_text
+from crawlers.common.text import clean_text, same_headline
 
 SOURCE_NAME = "Cổng Thông tin điện tử Bộ Khoa học và Công nghệ"
 BASE_SITE_URL = "https://mst.gov.vn/"
@@ -90,6 +91,7 @@ class ParsedLegalArticle(ParsedArticle):
     document_type: str = ""
     field: str = ""
     issued_date: str = ""
+    article_body: str | None = None
 
 
 @dataclass
@@ -181,6 +183,13 @@ def extract_article_links(html: str, page_url: str) -> list[str]:
 
 
 def find_nearest_date_text(node: BeautifulSoup) -> str:
+    # The title may cite the date of the earlier instrument being amended.
+    row = node.find_parent(class_="row")
+    if row and (date := row.select_one(".nbh, .nd .time")):
+        match = DATE_PATTERN.search(clean_text(date.get_text(" ")))
+        if match:
+            return match.group(1)
+
     for candidate in [node, *node.parents]:
         if getattr(candidate, "name", None) == "[document]":
             break
@@ -206,7 +215,8 @@ def extract_timeline_article_links(
         href = clean_text(tag.get("href"))
         absolute_url = urljoin(page_url, href).split("#")[0].split("?")[0].strip()
 
-        if not LEGAL_DOCUMENT_URL_PATTERN.match(urlparse(absolute_url).path):
+        parsed = urlparse(absolute_url)
+        if parsed.hostname != "mst.gov.vn" or not LEGAL_DOCUMENT_URL_PATTERN.match(parsed.path):
             continue
 
         has_document_links = True
@@ -345,6 +355,48 @@ def extract_published_at(soup: BeautifulSoup) -> Optional[str]:
     return None
 
 
+def extract_news_lead(soup: BeautifulSoup, title: str) -> str:
+    # MST sometimes uses the headline as its HTML description.
+    for selector in (".detail-sapo", '[data-role="sapo"]', ".article-sapo", ".sapo", ".summary", ".lead"):
+        for node in soup.select(selector):
+            value = clean_text(node.get_text(" "))
+            if value and not same_headline(title, value):
+                return value
+    for meta in (("property", "og:description"), ("name", "description")):
+        value = extract_meta_content(soup, meta)
+        if value and not same_headline(title, value):
+            return value
+    return ""
+
+
+def extract_news_text(soup: BeautifulSoup, title: str) -> tuple[str, str]:
+    """Keep a short WhatsApp fallback separate from the article text used by AI."""
+    # Remove unrelated blocks before selecting lead/body nodes. A recommendation
+    # may itself contain .summary or [data-role="content"] matching this article.
+    for extra in soup.select(
+        '[type="RelatedNewsBox"], .kbwscwl-relatedbox, [type="Photo"], .PhotoCMS_Caption, '
+        '.VideoCMS_Caption, aside, figure, figcaption, script, style, nav, footer, template, [hidden]'
+    ):
+        extra.extract()
+    lead = extract_news_lead(soup, title)
+    # A generic content panel can precede the article on the same page.
+    selectors = ('[itemprop="articleBody"]', ".detail-content", '[data-role="content"]')
+    for container in (node for selector in selectors for node in soup.select(selector)):
+        # Some templates repeat the headline inside the article itself.
+        for heading in container.select("h1, h2, h3, .detail-title, p"):
+            if same_headline(title, clean_text(heading.get_text(" "))):
+                heading.extract()
+        body = clean_text(container.get_text(" "))
+        if not body or same_headline(title, body):
+            continue
+        if not lead:
+            lead = next((text for p in container.select("p") if (text := clean_text(p.get_text(" ")))), body)
+            if len(lead) > 700:
+                lead = lead[:699].rsplit(" ", 1)[0] + "…"
+        return lead, body[:16000]
+    return lead, ""
+
+
 def extract_summary(soup: BeautifulSoup, url: str = "") -> str:
     labels = ["Trích yếu nội dung", "Trích yếu", "Tóm tắt"]
     if DRAFT_LEGAL_DOCUMENT_URL_PATTERN.match(urlparse(url).path):
@@ -375,13 +427,19 @@ def extract_summary(soup: BeautifulSoup, url: str = "") -> str:
 
 def parse_article(html: str, url: str) -> ParsedArticle:
     soup = BeautifulSoup(html, "html.parser")
+    title = extract_title(soup)
+    posted = html_publication_time(soup, ".detail-time, .article-date, .news-date, .publish-date, .detail__time")
+    published_at = extract_published_at(soup)
 
     code = ""
     agency = ""
     document_type = ""
     field = ""
     issued_date = ""
-    if LEGAL_DOCUMENT_URL_PATTERN.match(urlparse(url).path):
+    files = []
+    path = urlparse(url).path
+    if LEGAL_DOCUMENT_URL_PATTERN.match(path):
+        summary, article_body = extract_summary(soup, url), None
         code = extract_labeled_value(soup, "Số hiệu") or extract_labeled_value(
             soup,
             "Số / Ký hiệu",
@@ -390,26 +448,34 @@ def parse_article(html: str, url: str) -> ParsedArticle:
         document_type = extract_labeled_value(soup, "Hình thức văn bản")
         field = extract_labeled_value(soup, "Lĩnh vực")
         issued_date = extract_labeled_value(soup, "Ngày ban hành")
+        # Orders and laws share the same numeric detail pages and download markup.
+        section = "mst-drafts" if DRAFT_LEGAL_DOCUMENT_URL_PATTERN.match(path) else "mst-laws"
+        files = attachment_links(section, html, url)
+    else:
+        summary, article_body = extract_news_text(soup, title)
 
-    posted = html_publication_time(soup, ".detail-time, .article-date, .news-date, .publish-date, .detail__time")
     return ParsedLegalArticle(
-        title=extract_title(soup),
+        title=title,
         url=url,
         source=SOURCE_NAME,
-        published_at=extract_published_at(soup),
+        published_at=published_at,
         source_published_at=posted,
         publication_time_known=bool(posted),
-        summary_raw=extract_summary(soup, url),
+        summary_raw=summary,
+        article_body=article_body,
         code=code,
         agency=agency,
         document_type=document_type,
         field=field,
         issued_date=issued_date,
+        download_urls=files,
     )
 
 
-def legal_article_to_json_dict(article: ParsedArticle) -> dict[str, str | bool | None]:
+def legal_article_to_json_dict(article: ParsedArticle) -> dict[str, str | bool | list[str] | None]:
     output = article_to_json_dict(article)
+    if getattr(article, "article_body", None) is not None:
+        output["article_body"] = article.article_body
     output.update(
         {
             "code": getattr(article, "code", ""),
@@ -545,7 +611,7 @@ def crawl_bo_khoa_hoc_cong_nghe(
     require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
     max_timeline_pages: int = DEFAULT_TIMELINE_MAX_PAGES,
-) -> list[dict[str, Optional[str]]]:
+) -> list[dict[str, str | bool | list[str] | None]]:
     """
     Crawl the MST date listing page.
 
@@ -558,7 +624,7 @@ def crawl_bo_khoa_hoc_cong_nghe(
     session = requests.Session()
     session.headers.update(HEADERS)
 
-    results: list[dict[str, Optional[str]]] = []
+    results: list[dict[str, str | bool | list[str] | None]] = []
     seen_urls: set[str] = set()
 
     for normalized_date in target_dates:

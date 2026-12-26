@@ -1,3 +1,4 @@
+import json
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -5,6 +6,32 @@ from crawlers import bvhttdl
 
 
 class BvhttdlCrawlerTest(unittest.TestCase):
+    def test_management_listing_and_detail_only_keep_current_document_files(self):
+        html = """
+        <table>
+          <tr>
+            <td><a href="/van-ban-chi-tiet?vbid=1">Quyết định về dữ liệu</a></td>
+            <td><div class="vb-file-item"><a href="/uploads/a.pdf">QĐ</a></div></td>
+          </tr>
+          <tr>
+            <td><a href="/van-ban-chi-tiet?vbid=2">Văn bản khác</a></td>
+            <td><div class="vb-file-item"><a href="/uploads/b.pdf">Other</a></div></td>
+          </tr>
+        </table>
+        """
+        first, second = bvhttdl.extract_listing_articles(
+            html, "https://bvhttdl.gov.vn/van-ban-quan-ly", "van-ban-quan-ly",
+        )
+        self.assertEqual(first.download_urls, ["https://bvhttdl.gov.vn/uploads/a.pdf"])
+        self.assertEqual(second.download_urls, ["https://bvhttdl.gov.vn/uploads/b.pdf"])
+        files = json.dumps([{"RelativeUrl": "/uploads/annex.zip"}])
+        detail = f"""<script>window.__VB_DETAIL__ = {json.dumps({"TaiLieuDinhKem": files})};
+        window.__VB_OTHER__ = [{{"TaiLieuDinhKem":[{{"RelativeUrl":"/uploads/b.pdf"}}]}}];</script>"""
+        enriched = bvhttdl.enrich_article_from_detail(first, detail)
+        self.assertEqual(bvhttdl.article_to_json_dict(enriched)["download_urls"], [
+            "https://bvhttdl.gov.vn/uploads/a.pdf", "https://bvhttdl.gov.vn/uploads/annex.zip",
+        ])
+
     def test_build_listing_page_url_uses_section_and_page_number(self):
         self.assertEqual(
             bvhttdl.build_listing_page_url("van-ban-du-thao", 2),
@@ -110,6 +137,10 @@ class BvhttdlCrawlerTest(unittest.TestCase):
                   của Thông tư về quyền tác giả
                 </h1>
                 <div>Thời hạn: 13/07/2026 - 23/07/2026</div>
+                <div class="gyk-detail-files">
+                  <a href="/uploads/doc/hoso.docx#top">Hồ sơ</a>
+                  <a href="https://other.example/uploads/other.pdf">Other</a>
+                </div>
               </body>
             </html>
         """
@@ -137,6 +168,7 @@ class BvhttdlCrawlerTest(unittest.TestCase):
             "https://bvhttdl.gov.vn/y-kien-cho-van-ban-du-thao?dtid=7726",
         )
         self.assertEqual(results[0]["published_at"], "2026-07-13 00:00")
+        self.assertEqual(results[0]["download_urls"], ["https://bvhttdl.gov.vn/uploads/doc/hoso.docx"])
 
     def test_crawl_keeps_draft_when_deadline_start_is_on_or_before_target_date(self):
         listing_html = """

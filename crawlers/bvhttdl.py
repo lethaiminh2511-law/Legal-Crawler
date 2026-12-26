@@ -14,6 +14,7 @@ import requests
 from bs4 import BeautifulSoup, Tag
 
 from crawlers.common.dates import VN_TZ, explicit_timestamp, format_datetime, html_publication_time, is_within_days
+from crawlers.common.document_download import attachment_links, normalized_links
 from crawlers.common.http import fetch_html
 from crawlers.common.io import write_json
 from crawlers.common.keywords import is_relevant_text
@@ -131,7 +132,7 @@ def get_target_dates(
 
 def is_bvhttdl_url(url: str) -> bool:
     parsed = urlparse(url)
-    return parsed.netloc.endswith("bvhttdl.gov.vn")
+    return parsed.scheme in {"http", "https"} and parsed.netloc.lower() in {"bvhttdl.gov.vn", "www.bvhttdl.gov.vn"}
 
 
 def is_document_url(url: str) -> bool:
@@ -345,6 +346,12 @@ def extract_listing_articles(html: str, page_url: str, section: str) -> list[Par
         if "dự thảo" in category.lower():
             deadline_start, deadline_end = extract_deadline_dates(find_nearest_deadline_text(link))
 
+        # The management grid lists files in a separate cell of the same row.
+        # Preserve them even if the detail page is down or needs JavaScript.
+        row = link.find_parent(["tr", "article"])
+        tags = row.select(".vb-file-item a[href], .gyk-file-item a[href]") if row else []
+        files = normalized_links((tag["href"] for tag in tags), page_url)
+
         article = ParsedBvhttdlArticle(
             title=title,
             url=url,
@@ -357,6 +364,7 @@ def extract_listing_articles(html: str, page_url: str, section: str) -> list[Par
             document_type=infer_document_type(category, title),
             deadline_start=deadline_start,
             deadline_end=deadline_end,
+            download_urls=files,
         )
 
         existing = articles_by_url.get(url)
@@ -391,6 +399,8 @@ def enrich_article_from_detail(article: ParsedBvhttdlArticle, html: str) -> Pars
     )
 
     source_time = explicit_timestamp(posted) or html_publication_time(soup) or article.posting_time()
+    section = "vh-laws" if article.category == "Văn bản quản lý" else "vh-drafts"
+    files = attachment_links(section, html, article.url)
     return ParsedBvhttdlArticle(
         title=title,
         url=article.url,
@@ -407,6 +417,7 @@ def enrich_article_from_detail(article: ParsedBvhttdlArticle, html: str) -> Pars
         issuing_agency=extract_labeled_value(soup, "Cơ quan ban hành"),
         document_number=extract_labeled_value(soup, "Số hiệu")
         or extract_labeled_value(soup, "Số / ký hiệu"),
+        download_urls=list(dict.fromkeys([*article.download_urls, *files])),
     )
 
 
@@ -455,7 +466,7 @@ def is_relevant_article(
     )
 
 
-def article_to_json_dict(article: ParsedBvhttdlArticle) -> dict[str, str | bool | None]:
+def article_to_json_dict(article: ParsedBvhttdlArticle) -> dict[str, str | bool | list[str] | None]:
     return {
         **base_fields(article),
         "category": article.category,
@@ -478,12 +489,12 @@ def crawl_bo_van_hoa_the_thao_du_lich(
     require_legal_keyword: bool = False,
     require_topic_keyword: bool = True,
     now: Optional[datetime] = None,
-) -> list[dict[str, Optional[str]]]:
+) -> list[dict[str, str | bool | list[str] | None]]:
     session = requests.Session()
     session.headers.update(HEADERS)
 
     target_dates = get_target_dates(days=days, target_date=target_date, now=now)
-    results: list[dict[str, Optional[str]]] = []
+    results: list[dict[str, str | bool | list[str] | None]] = []
     seen_urls: set[str] = set()
 
     for section in sections or list(DEFAULT_SECTIONS):

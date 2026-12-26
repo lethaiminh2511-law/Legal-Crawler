@@ -5,10 +5,64 @@ nguyên bộ lọc và lịch quét. Khi bật phân tích trên WhatsApp, bot c
 tắt và tác động trước khi gửi. Nếu không có kết quả hợp lệ, bot dùng mô tả
 gốc và không gửi thêm bản phân tích sau đó.
 
-AI đọc tiêu đề và `summary_raw` của tin sắp gửi, hoặc trích đoạn
-quanh từ khóa trong tệp khớp đầu tiên mà document_watch đã đọc. Tối đa 16.000 byte
-cho mỗi đầu vào. OCR có thể chỉ cung cấp một trang. Tin có trích đoạn dùng trích đoạn đó kèm tiêu đề.
-Bot không đọc lại toàn bộ hồ sơ, không rà soát tin đã bị lọc, không đưa hồ sơ khách hàng lên WhatsApp. Chỉ bật trên nguồn công khai được phép xử lý qua OpenAI.
+Với tin tức trên `mst.gov.vn`, bot đọc đoạn mở đầu và thân bài trong giới hạn 16.000
+byte UTF-8 cho cả đầu vào. Bot loại tin liên quan, chú thích ảnh và video, cùng tiêu đề
+lặp trong thân bài. Trích dẫn phải khớp nội dung phía sau tiêu đề. Nếu tin chỉ có
+tiêu đề, bot bỏ qua AI và vẫn gửi liên kết.
+
+## AI đọc tài liệu nào?
+
+Với 12 chuyên mục dưới đây, bot lấy liên kết tệp từ danh sách và trang chi tiết.
+Cả lịch quét nhanh và bản tin theo giờ dùng chung bộ đọc.
+
+| Nguồn | Chuyên mục | Crawler |
+| --- | --- | --- |
+| Bộ Công an | Lấy ý kiến dự thảo | `bocongan.py` |
+| Bộ Công Thương | Văn bản pháp luật, dự thảo văn bản | `bocongthuong.py` |
+| Bộ Tư pháp | Tài liệu thẩm định | `moj.py` |
+| Bộ VHTTDL | Văn bản dự thảo, văn bản quản lý | `bvhttdl.py` |
+| Bộ KH&CN | Văn bản pháp luật, ý kiến người dân, chỉ đạo điều hành | `bokhcn.py` |
+| Cổng văn bản Chính phủ | Trang chủ, hệ thống văn bản (gồm bộ lọc `classid=1&mode=1`) | `vbcp.py` |
+| VIB Online | Dự thảo | `vibonline.py` |
+
+- **Tin đã khớp từ khóa trên web.** Khi bật AI, bot ưu tiên văn bản chính theo tên tệp,
+  đọc cả tệp không lặp lại từ khóa và gom tối đa 5 trích đoạn trong một lần phân tích.
+  Mỗi hồ sơ có ngân sách 30 giây để tải và đọc tối đa 5 liên kết. Giới hạn đầu vào
+  là 16.000 byte UTF-8, gồm tiêu đề và trích đoạn. Tài liệu dài có thể chỉ được đọc
+  một phần. Với tệp có từ khóa, bot ưu tiên đoạn gần từ khóa.
+- **Chỉ nội dung tệp khớp từ khóa.** `document_watch.py` vẫn quét nền theo lịch,
+  kể cả khi AI tắt. Khi bật AI, bot dùng lại đoạn tìm thấy ở tệp khớp đầu tiên.
+- **Căn cứ.** Mỗi trích dẫn cho tóm tắt và tác động phải xuất hiện trong một
+  đoạn tài liệu đã gửi. Tiêu đề chỉ giúp nhận diện hồ sơ. Tên tệp chỉ lưu trong
+  phạm vi đọc của báo cáo nội bộ. Bot giữ liên kết tải trong tin WhatsApp.
+- **Khi thiếu dữ liệu.** Nếu tệp được nhận diện nhưng không đọc được, hoặc trích dẫn
+  không khớp, bot dùng nội dung gốc. Với bài không có liên kết tệp, AI vẫn có thể
+  đọc tiêu đề và mô tả. Khi trang chi tiết tạm lỗi và danh sách chưa có tệp,
+  lịch quét nhanh có thể chờ thêm một lượt trước khi gửi bài khớp từ khóa.
+- **Dùng lại kết quả.** Các kênh dùng chung kết quả cho cùng URL, tiêu đề, mô tả
+  và danh sách liên kết. Nếu máy chủ thay nội dung tệp tại cùng URL mà không đổi
+  thông tin bài, bot có thể dùng lại kết quả đã lưu. Hệ thống giữ lịch sử chống
+  trùng và không phát lại các tin đã gửi.
+
+Bộ đọc hỗ trợ PDF (gồm OCR tiếng Việt và tiếng Anh), DOC, DOCX, DOCM, ZIP,
+RAR và 7z. Bot bỏ qua bình luận, phần xóa và phần gạch ngang được đánh dấu
+trực tiếp trong XML của Word. Tệp Excel chỉ có liên kết tải. Chỉ bật AI cho
+nguồn công khai được phép xử lý qua OpenAI.
+
+### Kiểm tra trên máy chủ
+
+Cài công cụ đọc theo [hướng dẫn triển khai](creating-new-crawler.md#attachment-only-topic-matches).
+Chạy hai lệnh sau tại thư mục gốc bằng tài khoản chạy cron.
+
+```bash
+.venv/bin/python document_watch.py --check
+.venv/bin/python date_watch.py --check-documents
+```
+
+Lệnh đầu kiểm tra công cụ cục bộ. Lệnh sau kiểm tra danh sách và thử đọc
+một tệp từ tối đa ba bài đầu mỗi chuyên mục. Cả hai đều không gọi OpenAI,
+không gửi WhatsApp và không sửa hàng đợi. Lỗi của một nguồn được báo riêng.
+Giữ các lịch có sẵn trong `crontab_cmd.sh`.
 
 ## Triển khai trên máy chủ
 
@@ -146,6 +200,11 @@ giữ từ khóa và các liên kết tải tệp đính kèm của hồ sơ.
 Khi trích dẫn khớp nguồn, tóm tắt AI thay cho mô tả gốc, kèm tối đa bốn
 tác động theo nhóm đối tượng trong cùng tin. Nếu chưa xác định được đối tượng
 chịu tác động, bot giữ phần tóm tắt và bỏ qua mục **Tác động dự kiến**.
+Bot lọc các câu báo thiếu thông tin về tình trạng pháp lý hoặc đối tượng chịu
+tác động trong cả kết quả mới và kết quả đã lưu. Bot giữ nội dung có căn cứ
+và kiểm tra trích dẫn của từng ý được giữ lại trong kết quả mới. Nếu không còn
+gì để tóm tắt, bot dùng mô tả gốc khi có và khác tiêu đề. Nếu không có mô tả
+riêng, tin vẫn giữ tiêu đề, nguồn, thời gian và liên kết.
 Trích dẫn khớp không bảo đảm AI diễn giải đúng. Phạm vi dữ liệu đã đọc
 chỉ có trong báo cáo nội bộ.
 
@@ -174,7 +233,9 @@ umask 077
 
 Có thể bỏ --profiles để chỉ đọc tóm tắt và vai trò. Mỗi dòng là một kết quả JSON.
 ready nghĩa là trích dẫn có trong nguồn, vẫn cần luật sư kiểm tra cách diễn giải.
-review cần đọc thủ công. pending đang chờ hoặc chờ thử lại. Không có vai trò khớp
+`skipped` nghĩa là AI không có nội dung để tóm tắt. Bot bỏ qua phần này và không
+tính là lỗi. `review` cần kiểm tra thủ công. `pending` đang chờ hoặc chờ thử lại.
+`reading` đang tải và đọc tài liệu. `unreadable` chưa lấy được văn bản để phân tích. Không có vai trò khớp
 chưa đủ để kết luận khách hàng không liên quan.
 
 ## Chi phí

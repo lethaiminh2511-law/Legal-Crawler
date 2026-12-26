@@ -15,6 +15,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from crawlers.common.dates import explicit_timestamp, html_publication_time
+from crawlers.common.document_download import attachment_links, normalized_links
 from crawlers.common.keywords import LEGAL_KEYWORDS, TOPIC_KEYWORDS, is_relevant_text, keyword_hits
 from crawlers.common.models import ParsedArticle, article_to_json_dict
 
@@ -256,6 +257,11 @@ def extract_meta_content(soup: BeautifulSoup, *selectors: tuple[str, str]) -> st
     return ""
 
 
+def _listing_downloads(row) -> list[str]:
+    # The file column is a sibling of the title column, including on draft rows.
+    return normalized_links((a["href"] for a in row.select("a[href]")), BASE_SITE_URL)
+
+
 def extract_listing_articles(html: str) -> list[ParsedArticle]:
     soup = BeautifulSoup(html, "html.parser")
     articles: list[ParsedArticle] = []
@@ -286,16 +292,19 @@ def extract_listing_articles(html: str) -> list[ParsedArticle]:
             summary = clean_text(summary_node.get_text(" ") if summary_node else "")
 
         posted = None if cells else explicit_timestamp(date_text)
+        url = urljoin(BASE_SITE_URL, href.lstrip("/"))
+        is_law = url.startswith(BASE_SITE_URL + "van-ban-phap-luat/")
         articles.append(
             ParsedArticle(
                 title=title,
-                url=urljoin(BASE_SITE_URL, href.lstrip("/")),
+                url=url,
                 source=SOURCE_NAME,
                 published_at=format_datetime(date_text),
                 # Document tables show the issue date. News cards carry posting times.
                 source_published_at=posted,
                 publication_time_known=bool(posted),
                 summary_raw=summary,
+                download_urls=_listing_downloads(node) if is_law else [],
             )
         )
 
@@ -340,22 +349,25 @@ def extract_draft_listing_articles(html: str) -> list[ParsedArticle]:
         href = clean_text(title_tag.get("href"))
         title = clean_text(title_tag.get_text(" ") or title_tag.get("title"))
 
-        if not href or "/du-thao-van-ban/" not in href:
+        url = urljoin(BASE_SITE_URL, href)
+        if not url.startswith(DRAFT_LISTING_URL + "/"):
             continue
         if not title or title.lower() == "xem góp ý":
             continue
 
         item_text = find_draft_item_text(title_tag)
         published_at, summary = extract_draft_date_summary(item_text)
+        row = title_tag.find_parent(["tr", "article", "li"]) or title_tag.find_parent(class_="draft-row")
 
         articles.append(
             ParsedArticle(
                 title=title,
-                url=urljoin(BASE_SITE_URL, href.lstrip("/")),
+                url=url,
                 source=SOURCE_NAME,
                 published_at=published_at,
                 publication_time_known=False,  # Ngày bắt đầu lấy ý kiến
                 summary_raw=summary,
+                download_urls=_listing_downloads(row) if row else [],
             )
         )
 
@@ -420,6 +432,11 @@ def extract_summary(soup: BeautifulSoup) -> str:
 def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
     soup = BeautifulSoup(html, "html.parser")
     posted = html_publication_time(soup, ".article-date, .publish-time") or fallback.posting_time()
+    files = list(fallback.download_urls)
+    if fallback.url.startswith(DRAFT_LISTING_URL + "/"):
+        files.extend(attachment_links("ct-drafts", html, fallback.url))
+    elif fallback.url.startswith(BASE_SITE_URL + "van-ban-phap-luat/"):
+        files.extend(attachment_links("ct-laws", html, fallback.url))
 
     return ParsedArticle(
         title=extract_title(soup) or fallback.title,
@@ -429,6 +446,7 @@ def parse_article_detail(html: str, fallback: ParsedArticle) -> ParsedArticle:
         source_published_at=posted,
         publication_time_known=bool(posted),
         summary_raw=extract_summary(soup) or fallback.summary_raw,
+        download_urls=list(dict.fromkeys(files)),
     )
 
 

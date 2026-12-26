@@ -481,7 +481,11 @@ MOJ appraisal documents enter the queue from `moj_watch.py`. The other eleven
 enter from `date_watch.py`, including timed VIB draft rows. Enqueue after link
 extraction and before discarding articles without a topic. Check both
 `download_urls` and `attachment_urls`. Posts that already match the normal
-filter keep their existing delivery path. The first scan uses older articles
+filter keep their existing delivery path. When AI is enabled, the sender reads
+attachments for these posts before analysis. Keep file links in the source
+crawler's JSON for both schedules. Run `python date_watch.py --check-documents`
+to sample one file per section without AI calls, messages or state changes.
+The first scan uses older articles
 as a baseline to avoid replaying historical alerts.
 
 On Debian or Ubuntu, install the readers and verify them as the cron user.
@@ -494,7 +498,7 @@ sudo apt-get install poppler-utils antiword libarchive-tools util-linux tesserac
 Install the extra `document_watch.py` entry in `crontab_cmd.sh` once. Its own
 lock lets the five-minute polls run during OCR. The worker looks for pending
 files every minute. It downloads only allowlisted HTTPS sources, never runs
-macros and uses local extraction. It reads DOC, DOCX, PDF, ZIP and RAR,
+macros and uses local extraction. It reads DOC, DOCX, DOCM, PDF, ZIP, RAR and 7z,
 including nested folders. Sparse PDF pages get Vietnamese and English OCR.
 Word and PDF body text can qualify by itself. A matching file name cannot.
 The first matching attachment is enough. An alert includes the matching
